@@ -115,15 +115,15 @@ func (c *Documents) Content(ctx context.Context, id string, obo OnBehalf) ([]byt
 	// (an undeclared consumer fails closed under the freeze).
 	url := fmt.Sprintf("%s/api/v1/documents/%s/content?conduit=signing", c.baseURL, id)
 
-	resp, err := c.doer.DoServiceOnBehalf(ctx, c.audience, scopeDocRead, obo.Sub, obo.Token, http.MethodGet, url, nil, nil)
+	ctx, cancel := context.WithTimeout(ctx, documentReadTimeout)
+	defer cancel()
+
+	resp, err := c.doer.DoServiceOnBehalfStream(ctx, c.audience, scopeDocRead, obo.Sub, obo.Token, http.MethodGet, url, documentHeader(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("document: content: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &HTTPError{Service: "document", StatusCode: resp.StatusCode, Body: string(resp.Body)}
-	}
 
-	return resp.Body, nil
+	return readDocument("document", resp)
 }
 
 // DataObjects fetches a container's inner data objects (name + canonical digest)

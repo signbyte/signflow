@@ -40,6 +40,10 @@ var (
 	// The signing did not lose anything (the computed signature is independent); the
 	// signer reviews the now-latest document and signs again.
 	ErrChainAdvanced = errors.New("orchestrator: chain advanced under the co-sign merge")
+	// ErrNoRoomToSign is returned, before the provider is asked, for a document whose
+	// signed or archive-timestamped form could be more than the document service keeps:
+	// it would be signed and then refused, and the signature lost.
+	ErrNoRoomToSign = errors.New("orchestrator: the document is too large for what signing adds to it")
 	// ErrSigningInProgress is returned when another signer is already mid-signing this
 	// PDF chain. A PAdES signature is embedded incrementally (it cannot be merged like
 	// ASiC-E), so co-signers serialize: the caller retries once the current signer
@@ -343,6 +347,9 @@ func (c *Conductor) Begin(ctx context.Context, in BeginInput) (*BeginResult, err
 		pdf, err := c.docs.Content(ctx, signDocID, obo)
 		if err != nil {
 			return nil, fmt.Errorf("orchestrator: fetch document bytes: %w", err)
+		}
+		if len(pdf) > maxGrowingDocument {
+			return nil, ErrNoRoomToSign
 		}
 		const fileRef = "file0"
 		prepDoc.FileRef = fileRef
@@ -739,6 +746,9 @@ func (c *Conductor) ArchiveDocument(ctx context.Context, documentID, authCert st
 	if err != nil {
 		return nil, fmt.Errorf("orchestrator: fetch document content: %w", err)
 	}
+	if len(content) > maxGrowingDocument {
+		return nil, ErrNoRoomToSign
+	}
 
 	archived, err := c.signer.Archive(ctx, content, providerFilename(meta), authCert)
 	if err != nil {
@@ -780,6 +790,11 @@ func (c *Conductor) ValidateDocument(ctx context.Context, documentID string, obo
 
 	return normalizeReport(report)
 }
+
+// maxGrowingDocument is the most a document may be when the act puts more bytes into
+// it. The document service refuses a returned file over its per-file limit, 25 MiB by
+// default, and 1 MiB is ample room for a signature or an archive timestamp.
+const maxGrowingDocument = 24 << 20
 
 // providerFilename gives the provider the file extension it uses to pick its
 // processing path: a signed PDF stays a PDF, everything else is an ASiC-E

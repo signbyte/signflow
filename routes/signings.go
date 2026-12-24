@@ -461,6 +461,11 @@ func (r *router) mapErr(ctx *azugo.Context, err error) {
 		ctx.Error(pkerrors.NewProblem("err:signing:unsupportedFormat",
 			pkerrors.WithStatus(fasthttp.StatusNotImplemented),
 			pkerrors.WithDetail(err.Error())))
+	case errors.Is(err, orchestrator.ErrNoRoomToSign):
+		// Nothing was signed. The document service's own code for the limit this protects.
+		ctx.Error(pkerrors.NewProblem("err:document:fileTooLarge",
+			pkerrors.WithStatus(fasthttp.StatusRequestEntityTooLarge),
+			pkerrors.WithDetail("the document leaves no room for the signature or timestamp within the size limit")))
 	case errors.Is(err, orchestrator.ErrSigningInProgress):
 		// Another signer holds this PDF chain's active-signer lock. A structured 409 the
 		// portal turns into "another party is signing — try again in a moment" guidance;

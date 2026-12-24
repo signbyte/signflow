@@ -3,6 +3,28 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.5.1
+
+### Fixed
+
+- **Documents larger than 16 MiB can be validated, signed and archive-timestamped.** Reading a document from the
+  document service, or a signed or archive-timestamped document from the signing provider, failed with `500`
+  `err:signing:internal` above 16 MiB, although uploads up to 25 MiB are accepted. An answer longer than 64 MiB, or
+  shorter than its declared length, still fails so and is never cut. Validation and archive timestamps stay within the
+  signing provider's own limit for one file (25 MiB by default). Each such read has 90 seconds, the body included
+  (reading a document and fetching a signed one had 15). Nothing to configure; signflow holds the document in memory
+  while it passes it on, a few times its size, so set its memory limit with that in mind.
+- **A PDF to be signed, or a document to be archive-timestamped, of more than 24 MiB is refused before the provider is
+  asked:** `413` `err:document:fileTooLarge`. What signing adds could take it over the document service's limit for one
+  file, and the finished signature would then be refused.
+
+### Changed
+
+- **go-authbyte v0.55.0** (was v0.54.0) and **go-platform-kit v1.16.1** (was v1.16.0): the API takes only a token typed as
+  an access token (`at+jwt`; authbyte types its own so since v0.3.0) and refuses any other with `401`. While the
+  authorization server's keys cannot be fetched, a request is answered `503`, no longer `401`. A client error with no
+  title of its own carries its status's name instead of "Internal server error".
+
 ## v0.5.0
 
 ### Changed

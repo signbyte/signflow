@@ -1,6 +1,7 @@
 package clients
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -19,6 +20,7 @@ import (
 // doCall records one outbound call made through the fakeDoer.
 type doCall struct {
 	onBehalf bool
+	bounded  bool
 	timeout  time.Duration
 	audience string
 	scope    string
@@ -37,6 +39,45 @@ type fakeDoer struct {
 	resp  *authclient.BackgroundResponse
 	err   error
 	calls []doCall
+	// answerSize, when set, makes a streamed answer's body that many bytes long.
+	answerSize int64
+}
+
+// The stream forms answer the scripted response's body unread.
+func (f *fakeDoer) DoServiceStream(ctx context.Context, audience, scope, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.StreamResponse, error) {
+	_, bounded := ctx.Deadline()
+	f.calls = append(f.calls, doCall{bounded: bounded, audience: audience, scope: scope, method: method, url: fullURL, header: reqHeader, body: body})
+
+	return f.stream()
+}
+
+func (f *fakeDoer) DoServiceOnBehalfStream(ctx context.Context, audience, scope, sub, token, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.StreamResponse, error) {
+	_, bounded := ctx.Deadline()
+	f.calls = append(f.calls, doCall{bounded: bounded, onBehalf: true, audience: audience, scope: scope, sub: sub, token: token, method: method, url: fullURL, header: reqHeader, body: body})
+
+	return f.stream()
+}
+
+func (f *fakeDoer) stream() (*authclient.StreamResponse, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	var body io.Reader = bytes.NewReader(f.resp.Body)
+	if f.answerSize > 0 {
+		body = io.LimitReader(zeros{}, f.answerSize)
+	}
+
+	return &authclient.StreamResponse{StatusCode: f.resp.StatusCode, Header: f.resp.Header, Body: io.NopCloser(body)}, nil
+}
+
+// zeros is an endless body, so a long answer is not built before it is read.
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+
+	return len(p), nil
 }
 
 func (f *fakeDoer) DoService(_ context.Context, audience, scope, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.BackgroundResponse, error) {
