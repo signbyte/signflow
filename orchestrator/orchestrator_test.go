@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/signbyte/signflow/clients"
 	"github.com/signbyte/signflow/store"
@@ -31,6 +32,11 @@ type fakeSigner struct {
 	lastSignIdentityID, lastSealID                                                         string
 	lastArchiveAuthCert                                                                    string
 	lastPostAuthRedirect, lastAuthErrorRedirect                                            string
+	// archiveErr, archiveTakes and statusErr script Archive and Status.
+	archiveErr   error
+	archiveTakes time.Duration
+	archiveCalls int
+	statusErr    error
 }
 
 func (f *fakeSigner) Prepare(_ context.Context, flow string, docs []clients.PrepareDoc, opts clients.PrepareOptions) (*clients.PrepareResult, error) {
@@ -65,7 +71,7 @@ func (f *fakeSigner) PrepareWithFile(_ context.Context, flow string, docs []clie
 func (f *fakeSigner) Status(_ context.Context, _ string, _ int) (*clients.StatusResult, error) {
 	f.statusCalls++
 
-	return f.status, nil
+	return f.status, f.statusErr
 }
 
 func (f *fakeSigner) Submit(_ context.Context, _ string, _ []clients.ClientSignature) (*clients.StatusResult, error) {
@@ -95,6 +101,11 @@ func (f *fakeSigner) Validate(_ context.Context, _ []byte, filename string) ([]b
 func (f *fakeSigner) Archive(_ context.Context, signed []byte, filename, authCert string) ([]byte, error) {
 	f.lastArchiveFilename = filename
 	f.lastArchiveAuthCert = authCert
+	f.archiveCalls++
+	time.Sleep(f.archiveTakes)
+	if f.archiveErr != nil {
+		return nil, f.archiveErr
+	}
 
 	return append([]byte("archived:"), signed...), nil
 }
@@ -103,12 +114,15 @@ func (f *fakeSigner) Archive(_ context.Context, signed []byte, filename, authCer
 type fakeDocs struct {
 	archived         *clients.ArchivedDoc
 	storeArchivedErr error
-	lastArchivedID   string
-	meta             *clients.Meta
-	dataObjects      []clients.DataObject
-	container        *clients.Container
-	signedDoc        *clients.SignedDoc
-	content          []byte
+	// storeArchivedErrN bounds how many StoreArchived calls fail (0 = all).
+	storeArchivedErrN, storeArchivedCalls int
+	lastExpectedHash                      string
+	lastArchivedID                        string
+	meta                                  *clients.Meta
+	dataObjects                           []clients.DataObject
+	container                             *clients.Container
+	signedDoc                             *clients.SignedDoc
+	content                               []byte
 	// metaErr / completeErr / storeSignedErr, when set, are returned from Metadata /
 	// Complete / StoreSignedDocument. completeErrN bounds how many Complete calls fail
 	// before succeeding (0 = always fail) — used to model a keep-latest CAS rejection
@@ -161,7 +175,8 @@ func (f *fakeDocs) Complete(_ context.Context, id string, _ []byte, obo clients.
 	return f.container, nil
 }
 
-func (f *fakeDocs) StoreSignedDocument(_ context.Context, parentID string, _ []byte, _, _ string, obo clients.OnBehalf) (*clients.SignedDoc, error) {
+func (f *fakeDocs) StoreSignedDocument(_ context.Context, parentID string, _ []byte, _, _, expectedHash string, obo clients.OnBehalf) (*clients.SignedDoc, error) {
+	f.lastExpectedHash = expectedHash
 	f.storeSignedCalls++
 	f.lastStoreSignedID = parentID
 	f.lastOBO = obo
@@ -173,10 +188,12 @@ func (f *fakeDocs) StoreSignedDocument(_ context.Context, parentID string, _ []b
 	return f.signedDoc, nil
 }
 
-func (f *fakeDocs) StoreArchived(_ context.Context, id string, _ []byte, _ string, obo clients.OnBehalf) (*clients.ArchivedDoc, error) {
+func (f *fakeDocs) StoreArchived(_ context.Context, id string, _ []byte, _, expectedHash string, obo clients.OnBehalf) (*clients.ArchivedDoc, error) {
 	f.lastArchivedID = id
 	f.lastOBO = obo
-	if f.storeArchivedErr != nil {
+	f.lastExpectedHash = expectedHash
+	f.storeArchivedCalls++
+	if f.storeArchivedErr != nil && (f.storeArchivedErrN == 0 || f.storeArchivedCalls <= f.storeArchivedErrN) {
 		return nil, f.storeArchivedErr
 	}
 	if f.archived != nil {
@@ -530,7 +547,7 @@ func TestFinalizeRetriesOnChainAdvanced(t *testing.T) {
 		container:   &clients.Container{ContainerID: "cont-1", ContentHash: "h2"},
 		content:     []byte("merged"),
 		// The first two merge writes are rejected (chain advanced), then it commits.
-		completeErr:  &clients.HTTPError{Service: "document", StatusCode: 409, Body: `{"error":"chain_advanced"}`},
+		completeErr:  &clients.HTTPError{Service: "document", StatusCode: 409, Body: `{"code":"err:document:chainAdvanced","status":409}`},
 		completeErrN: 2,
 	}
 	env := &fakeEnvelope{view: &clients.EnvelopeView{
@@ -578,7 +595,7 @@ func TestFinalizeChainAdvancedExhausted(t *testing.T) {
 		container:   &clients.Container{ContainerID: "cont-1", ContentHash: "h2"},
 		content:     []byte("merged"),
 		// Every merge write is rejected (the chain head advances under us each time).
-		completeErr:  &clients.HTTPError{Service: "document", StatusCode: 409, Body: `{"error":"chain_advanced"}`},
+		completeErr:  &clients.HTTPError{Service: "document", StatusCode: 409, Body: `{"code":"err:document:chainAdvanced","status":409}`},
 		completeErrN: 0, // 0 = always fail
 	}
 	env := &fakeEnvelope{view: &clients.EnvelopeView{
@@ -804,7 +821,7 @@ func TestReconcileReadyFinalizesValidatesAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("signature not recorded: %v", err)
 	}
-	if !sig.Validated || sig.ValidationID == "" || sig.Level != "QES" {
+	if !sig.Validated || sig.ValidationID == "" || sig.Level != "QESIG" {
 		t.Fatalf("validation not linked onto signature: %+v", sig)
 	}
 
@@ -1086,7 +1103,7 @@ func TestFinalizePAdESChainAdvancedSurfaces(t *testing.T) {
 	docs := &fakeDocs{
 		meta:           &clients.Meta{ID: "doc-1", Filename: "c.pdf", Mime: "application/pdf", Kind: "source"},
 		content:        []byte("%PDF-1.7 source"),
-		storeSignedErr: &clients.HTTPError{Service: "document", StatusCode: 409, Body: `{"error":"chain_advanced"}`},
+		storeSignedErr: &clients.HTTPError{Service: "document", StatusCode: 409, Body: `{"code":"err:document:chainAdvanced","status":409}`},
 	}
 	c, _ := newConductor(signer, docs)
 

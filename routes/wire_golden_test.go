@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	answer "github.com/gmb-lib/go-validation-answer"
+	answer "github.com/gmb-lib/go-validation-answer/v2"
 
 	"github.com/go-quicktest/qt"
 )
@@ -31,11 +31,11 @@ func TestValidationAnswerWireGolden(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 
 	golden := `{"signatureId":"sig-1","verdict":"PASSED","format":"XAdES_BASELINE_LT",` +
-		`"level":"QES","signer":"TEST SIGNER","signerSerial":"` + testIDCodeLV(1) + `",` +
+		`"level":"QESIG","signer":"TEST SIGNER","signerSerial":"` + testIDCodeLV(1) + `",` +
 		`"containerForm":"ASiC-E","signingTime":"2026-06-27T07:22:26Z",` +
 		`"revocationTime":"2026-06-27T07:22:27Z","maxValidityTime":"2030-01-01T00:00:00Z",` +
 		`"signedFiles":["contract.pdf"],` +
-		`"signatures":[{"verdict":"PASSED","format":"XAdES_BASELINE_LT","level":"QES",` +
+		`"signatures":[{"verdict":"PASSED","format":"XAdES_BASELINE_LT","level":"QESIG",` +
 		`"signer":"TEST SIGNER","signerSerial":"` + testIDCodeLV(1) + `",` +
 		`"signingTime":"2026-06-27T07:22:26Z","revocationTime":"2026-06-27T07:22:27Z",` +
 		`"maxValidityTime":"2030-01-01T00:00:00Z"}],"pass":true}`

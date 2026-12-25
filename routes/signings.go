@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"context"
 	"errors"
 	"strings"
 
@@ -155,6 +156,7 @@ func (r *router) signingStatus(ctx *azugo.Context) {
 			EnvelopeID: res.EnvelopeID,
 			DocumentID: res.SlotID,
 			Format:     res.Validation.Format,
+			Level:      res.Validation.Level,
 			Passed:     res.Validation.Pass,
 			ReportRef:  res.Validation.ReportID,
 		})
@@ -168,6 +170,7 @@ func (r *router) signingStatus(ctx *azugo.Context) {
 		SigningDeadline:     res.SigningDeadline,
 		ContainerID:         res.ContainerID,
 		SignatureID:         res.SignatureID,
+		Error:               res.Error,
 	})
 }
 
@@ -301,6 +304,7 @@ func (r *router) validate(ctx *azugo.Context) {
 		EnvelopeID: out.Signature.EnvelopeID,
 		DocumentID: out.Signature.SlotID,
 		Format:     out.Result.Format,
+		Level:      out.Result.Level,
 		Passed:     out.Result.Pass,
 		ReportRef:  out.Result.ReportID,
 	})
@@ -352,6 +356,7 @@ func (r *router) validateDocument(ctx *azugo.Context) {
 		CallerSub:  ctx.User().ID(),
 		DocumentID: req.DocumentID,
 		Format:     res.Format,
+		Level:      res.Level,
 		Passed:     res.Pass,
 	})
 
@@ -389,7 +394,6 @@ func (r *router) requireScope(ctx *azugo.Context, level string) bool {
 	return false
 }
 
-// mapErr maps a conductor/store error onto the right problem envelope.
 // archiveTimestamp refreshes a signed document with a qualified archive
 // timestamp (B-LT → B-LTA) on the user's behalf: fetch the signed head, have
 // the provider embed an ARCHIVE_TIMESTAMP, store the archived form back in
@@ -400,8 +404,9 @@ func (r *router) requireScope(ctx *azugo.Context, level string) bool {
 // @param archiveRequest body request.archiveRequest true "The signed head document id"
 // @success 200 archiveResponse archiveResponse "The refreshed head"
 // @failure 404 string string "Unknown document / caller not on its chain"
-// @failure 409 string string "Chain advanced (the head changed mid-archive)"
-// @failure 422 string string "Not a signed document"
+// @failure 409 string string "The document kept changing while it was timestamped, or is being timestamped now"
+// @failure 504 string string "Reading or timestamping did not end in time"
+// @failure 422 string string "Not a signed document, refused by the trust service, or the result is not the same document"
 // @route /api/v1/archive-timestamps [post].
 func (r *router) archiveTimestamp(ctx *azugo.Context) {
 	if !r.requireScope(ctx, "write") {
@@ -435,6 +440,7 @@ func (r *router) archiveTimestamp(ctx *azugo.Context) {
 	})
 }
 
+// mapErr maps a conductor/store error onto the right problem envelope.
 func (r *router) mapErr(ctx *azugo.Context, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -474,6 +480,11 @@ func (r *router) mapErr(ctx *azugo.Context, err error) {
 			pkerrors.WithStatus(fasthttp.StatusConflict),
 			pkerrors.WithTitle("Another signer is signing this document"),
 			pkerrors.WithDetail("another party is currently signing this document; try again in a moment")))
+	case errors.Is(err, orchestrator.ErrArchiveInProgress):
+		ctx.Error(pkerrors.NewProblem("err:signing:inProgress",
+			pkerrors.WithStatus(fasthttp.StatusConflict),
+			pkerrors.WithTitle("The document is being timestamped"),
+			pkerrors.WithDetail("an archive timestamp is already being added to this document; try again in a moment")))
 	case errors.Is(err, orchestrator.ErrChainAdvanced):
 		// The document head moved on since this signing began, so the keep-latest CAS
 		// refused the write. This covers two shapes and the wording must fit both: a
@@ -490,12 +501,15 @@ func (r *router) mapErr(ctx *azugo.Context, err error) {
 		// source, and trace id) instead of collapsing it to a bare gateway error.
 		var he *clients.HTTPError
 		if errors.As(err, &he) {
-			outer := he.StatusCode
-			if outer >= fasthttp.StatusInternalServerError {
-				outer = fasthttp.StatusBadGateway
-			}
-			down, _ := pkerrors.ParseProblem([]byte(he.Body))
-			ctx.Error(pkerrors.Relay(down, r.AppName, outer))
+			ctx.Error(relayProblem(err, he, r.AppName))
+
+			return
+		}
+		// A service beneath did not answer in time, or the time the act has ran out.
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Log().Warn("signing operation timed out", zap.Error(err))
+			ctx.Error(pkerrors.NewProblem("err:upstream:unavailable",
+				pkerrors.WithStatus(fasthttp.StatusGatewayTimeout)))
 
 			return
 		}
@@ -503,6 +517,27 @@ func (r *router) mapErr(ctx *azugo.Context, err error) {
 		ctx.Log().Error("signing operation failed", zap.Error(err))
 		ctx.Error(pkerrors.NewProblem("err:signing:internal"))
 	}
+}
+
+// relayProblem is the problem signflow answers for a failed downstream call. The
+// detail of a decoded problem is internal again at every hop; for the refusal of
+// an archive timestamp it is the trust service's message, meant for the person,
+// and is marked public again. The mark is not part of the wire form, so whoever
+// renders the public answer has to do the same.
+func relayProblem(err error, he *clients.HTTPError, service string) *pkerrors.Problem {
+	outer := he.StatusCode
+	if outer >= fasthttp.StatusInternalServerError {
+		outer = fasthttp.StatusBadGateway
+	}
+	down, _ := pkerrors.ParseProblem([]byte(he.Body))
+	p := pkerrors.Relay(down, service, outer)
+
+	var refused *orchestrator.ArchiveRefusedError
+	if errors.As(err, &refused) && p.Detail != "" {
+		pkerrors.WithPublicDetail(p.Detail)(p)
+	}
+
+	return p
 }
 
 // subjectToken returns the raw inbound access token (without its auth scheme) so

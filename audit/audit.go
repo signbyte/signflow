@@ -10,7 +10,7 @@ import (
 	"azugo.io/azugo"
 	"go.uber.org/zap"
 
-	"github.com/gmb-lib/go-eidas-audit/eidas"
+	"github.com/gmb-lib/go-eidas-audit/v2/eidas"
 	"github.com/gmb-lib/go-platform-kit/broker"
 )
 
@@ -43,6 +43,9 @@ type Validation struct {
 	Format     string
 	Passed     bool
 	ReportRef  string
+	// Level is the level the validator found, in the validator's own code; empty
+	// when it gave none.
+	Level string
 }
 
 // ValidationPerformed records that a validation / re-validation completed.
@@ -54,12 +57,13 @@ func (r *Recorder) ValidationPerformed(ctx *azugo.Context, v Validation) {
 	}
 
 	err := r.eidas.ValidationPerformed(ctx, eidas.Validation{
-		Actor:       broker.Actor{ID: v.CallerSub, Type: "user"},
-		EnvelopeID:  v.EnvelopeID,
-		DocumentID:  v.DocumentID,
-		Format:      v.Format,
-		Passed:      v.Passed,
-		ReportS3Ref: v.ReportRef,
+		Actor:          broker.Actor{ID: v.CallerSub, Type: "user"},
+		EnvelopeID:     v.EnvelopeID,
+		DocumentID:     v.DocumentID,
+		Format:         v.Format,
+		Passed:         v.Passed,
+		ReportS3Ref:    v.ReportRef,
+		SignatureLevel: v.Level,
 	})
 	if err != nil {
 		r.log.Error("eidas validation emit failed", zap.Error(err))

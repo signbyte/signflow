@@ -25,7 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/gmb-lib/go-authbyte/authclient"
-	"github.com/gmb-lib/go-eidas-audit/eidas"
+	"github.com/gmb-lib/go-eidas-audit/v2/eidas"
 	"github.com/gmb-lib/go-platform-kit/broker"
 	"github.com/gmb-lib/go-platform-kit/broker/natsbroker"
 	"github.com/gmb-lib/go-platform-kit/platform"
@@ -222,15 +222,16 @@ func (a *App) Start() error {
 	return a.App.Start()
 }
 
-// Stop releases the store, then stops the server, then closes the broker
-// connection. Ordering matters: a.App.Stop() runs the audit drain task's Stop
-// (flushing the outbox) while the broker connection is still live; only then is it
-// closed.
+// Stop stops the server, then releases the store, then closes the broker
+// connection. Ordering matters: a.App.Stop() waits for the requests in flight, up
+// to the server's shutdown timeout, while the store is still open for what they
+// write, and runs the audit drain task's Stop (flushing the outbox) while the
+// broker connection is still live; only then are the two closed.
 func (a *App) Stop() {
+	a.App.Stop()
 	if a.store != nil {
 		a.store.Close()
 	}
-	a.App.Stop()
 	if a.natsConn != nil {
 		a.natsConn.Close()
 	}

@@ -116,6 +116,18 @@ type DocRef struct {
 	DigestAlgorithm string `json:"digestAlgorithm,omitempty"`
 	State           string `json:"state,omitempty"`
 	DownloadURL     string `json:"downloadUrl,omitempty"`
+	// DocumentHash (status) is the SHA-256 (base64) of the file the job was given
+	// to sign; empty when the provider does not know it.
+	DocumentHash string `json:"documentHash,omitempty"`
+	// Error (status) says why a document failed.
+	Error *DocError `json:"error,omitempty"`
+}
+
+// DocError is why one document of a job failed: an err:domain:reason code and,
+// for a refusal by the trust service, its own message.
+type DocError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type authorization struct {

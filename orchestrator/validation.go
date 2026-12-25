@@ -3,7 +3,7 @@ package orchestrator
 import (
 	"time"
 
-	answer "github.com/gmb-lib/go-validation-answer"
+	answer "github.com/gmb-lib/go-validation-answer/v2"
 )
 
 // The validation answer — the normalized field set, its verdict vocabulary,

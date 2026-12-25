@@ -277,7 +277,7 @@ func TestDocumentsStoreSignedDocumentDefaultsFilename(t *testing.T) {
 	d := &fakeDoer{resp: okResp(`{"signedDocumentId":"sd1","contentHash":"h1"}`)}
 	docs := NewDocuments(d, "http://document", "aud")
 
-	out, err := docs.StoreSignedDocument(context.Background(), "doc-1", []byte("pdf-bytes"), "application/pdf", "", OnBehalf{Sub: "u1", Token: "tok"})
+	out, err := docs.StoreSignedDocument(context.Background(), "doc-1", []byte("pdf-bytes"), "application/pdf", "", "", OnBehalf{Sub: "u1", Token: "tok"})
 	qt.Assert(t, qt.IsNil(err))
 	qt.Assert(t, qt.Equals(out.SignedDocumentID, "sd1"))
 
@@ -288,7 +288,7 @@ func TestDocumentsStoreSignedDocumentKeepsGivenFilename(t *testing.T) {
 	d := &fakeDoer{resp: okResp(`{"signedDocumentId":"sd1"}`)}
 	docs := NewDocuments(d, "http://document", "aud")
 
-	_, err := docs.StoreSignedDocument(context.Background(), "doc-1", []byte("pdf-bytes"), "application/pdf", "contract.pdf", OnBehalf{Sub: "u1", Token: "tok"})
+	_, err := docs.StoreSignedDocument(context.Background(), "doc-1", []byte("pdf-bytes"), "application/pdf", "contract.pdf", "", OnBehalf{Sub: "u1", Token: "tok"})
 	qt.Assert(t, qt.IsNil(err))
 
 	assertMultipartFile(t, d.last().header.Get("Content-Type"), d.last().body, "signed", "contract.pdf", "pdf-bytes")
@@ -522,4 +522,52 @@ func assertMultipartFile(t *testing.T, contentType string, body []byte, field, f
 
 		return
 	}
+}
+
+// formFields reads the text fields of a recorded multipart call.
+func formFields(t *testing.T, call doCall) map[string]string {
+	t.Helper()
+	_, params, err := mime.ParseMediaType(call.header.Get("Content-Type"))
+	qt.Assert(t, qt.IsNil(err))
+	form, err := multipart.NewReader(bytes.NewReader(call.body), params["boundary"]).ReadForm(1 << 20)
+	qt.Assert(t, qt.IsNil(err))
+
+	out := map[string]string{}
+	for k, v := range form.Value {
+		out[k] = strings.Join(v, ",")
+	}
+
+	return out
+}
+
+// Both routes that replace a signed head are sent the hash of the document the
+// new bytes were made from, and no such field when it is not known.
+func TestDocumentsReplacementsSendTheExpectedHash(t *testing.T) {
+	d := &fakeDoer{resp: okResp(`{}`)}
+	docs := NewDocuments(d, "http://docs", "svc:document")
+	obo := OnBehalf{Sub: "u1", Token: "tok"}
+	ctx := context.Background()
+
+	_, err := docs.StoreArchived(ctx, "doc-1", []byte("a"), "c.asice", "HASH+/=", obo)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.DeepEquals(formFields(t, d.last()), map[string]string{"expectedHash": "HASH+/="}))
+
+	_, err = docs.StoreSignedDocument(ctx, "doc-1", []byte("p"), "application/pdf", "c.pdf", "HASH+/=", obo)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.DeepEquals(formFields(t, d.last()), map[string]string{"mime": "application/pdf", "expectedHash": "HASH+/="}))
+
+	_, err = docs.StoreSignedDocument(ctx, "doc-1", []byte("p"), "application/pdf", "c.pdf", "", obo)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.DeepEquals(formFields(t, d.last()), map[string]string{"mime": "application/pdf"}))
+}
+
+// The status of a job carries why a document failed and what was signed.
+func TestSignerStatusReadsTheErrorAndTheHash(t *testing.T) {
+	d := &fakeDoer{resp: okResp(`{"jobId":"j","state":"FAILED","documents":[{"documentId":"d1","state":"FAILED",` +
+		`"documentHash":"aGFzaA==","error":{"code":"err:signing:providerRefused","message":"no"}}]}`)}
+
+	out, err := NewSigner(d, "http://signer", "svc:signer").Status(context.Background(), "j", 0)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(out.Documents[0].DocumentHash, "aGFzaA=="))
+	qt.Check(t, qt.DeepEquals(out.Documents[0].Error, &DocError{Code: "err:signing:providerRefused", Message: "no"}))
 }

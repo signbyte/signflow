@@ -55,13 +55,13 @@ The public probes return a plain `{status}` body; everything under `/api/v1` is 
 | `GET /healthz` | — | Liveness — 200 whenever the process is up |
 | `GET /readyz` | — | Readiness — 503 (`{status:"not_ready"}`) when the signing/validation store is unreachable |
 | `POST /api/v1/signings` | `signatures:create` | Begin signing a slot: `{envelopeId, slotId, flow, sigFormat, documentId, …}` → `{jobId, state, authorizeUrl?}` (redirect flows) or `{signAlgorithm, documents[]}` (in-browser digests to sign) |
-| `GET /api/v1/signings/{jobId}/status?wait=` | `signatures:read` | Reconciled provider status; optional long-poll. On the first ready turn it assembles the container, records the signature, validates, and reports evidence — then idempotent → `{jobId, state, verificationCode?, verificationMessage?, signingDeadline?, containerId?, signatureId?}`. `verificationCode`, `verificationMessage` + `signingDeadline` (epoch ms) ride along during the device-push confirmation window (eID Scan) — the code and prompt the user matches on their phone before authorizing |
+| `GET /api/v1/signings/{jobId}/status?wait=` | `signatures:read` | Reconciled provider status; optional long-poll. On the first ready turn it assembles the container, records the signature, validates, and reports evidence — then idempotent → `{jobId, state, verificationCode?, verificationMessage?, signingDeadline?, containerId?, signatureId?, error?}`. `error` is `{code, providerMessage?}`, only in state `FAILED` ([why it failed](#refusals-and-failures)). `verificationCode`, `verificationMessage` + `signingDeadline` (epoch ms) ride along during the device-push confirmation window (eID Scan) — the code and prompt the user matches on their phone before authorizing |
 | `POST /api/v1/signings/{jobId}/client-signature` | `signatures:write` | Submit the in-browser (Web eID) client-produced signature value(s) → `{jobId, state}` |
 | `POST /api/v1/signings/{jobId}/abandon` | `signatures:write` | Release a signing attempt's chain lock **without** declining the slot (the signer cancelled at the provider and will retry); owner-checked, idempotent |
 | `GET /api/v1/chain-free?envelopeId=&wait=` | `signatures:read` | A blocked co-signer's long-poll: block up to `wait` seconds (capped) until the PDF chain's active-signer lock frees → `{free}` |
 | `POST /api/v1/validations` | `signatures:read` | Validate / re-validate a recorded signature on demand → the normalized validation answer |
 | `POST /api/v1/document-validations` | `signatures:read` | Validate a signed document ON DEMAND (an uploaded already-signed file, or any signed head) → the normalized answer, returned without persisting anything (the durable answer stays the one recorded at signing) |
-| `POST /api/v1/archive-timestamps` | `signatures:write` | Refresh a signed document with a qualified archive timestamp (B-LT → B-LTA): fetch the signed head on the user's behalf, have the provider embed an `ARCHIVE_TIMESTAMP`, store the archived form back in place (same document id). `{documentId, authCertificate}` — the auth certificate is the signed-in user's, relayed to the provider so the timestamp request is made in the acting user's name |
+| `POST /api/v1/archive-timestamps` | `signatures:write` | Refresh a signed document with a qualified archive timestamp (B-LT → B-LTA): fetch the signed head on the user's behalf, have the provider embed an `ARCHIVE_TIMESTAMP`, store the archived form back in place (same document id). It may be asked for at any time, also while others still have to sign ([below](#an-archive-timestamp-at-any-time)). `{documentId, authCertificate}` — the auth certificate is the signed-in user's, relayed to the provider so the timestamp request is made in the acting user's name |
 
 Signing **flows** (`flow`): `webEid`, `legacyEid`, `eidScan`, `eparakstsMobile`, `eparakstsMobileEseal`, `cscEidScan`, `cscEidPlugin`. Signature **formats** (`sigFormat`): `XAdES`, `PAdES`. The in-browser flows (`webEid`, and `legacyEid`, the same card signing through the provider's own browser plugin) additionally require the card's `signingCertificate` + `authCertificate` (public certificates, request-scoped — never persisted or logged); the redirect flows carry `postAuthRedirect` / `authErrorRedirect` return URLs with a `{jobId}` placeholder, and may carry the caller's login-captured identity (`signIdentityId` + the certificates, plus `sealId` picking which seal signs) — all pass-throughs to the provider, which then skips its own identity resolution; absent, the provider resolves identities itself.
 
@@ -143,7 +143,7 @@ sequenceDiagram
     SF->>SG: download(jobId) — fileless ASiC-E
     SF->>DOC: complete(container) — bytes injected here
     DOC-->>SF: containerId
-    SF->>PG: signing.insert_signature (record) · reconcile_job COMPLETED
+    SF->>PG: signing.insert_signature (record; completes the job)
     SF->>DOC: (validate) content(containerId)
     SF->>SG: validate(container) → verbatim report
     SF->>SF: normalizeReport → portal answer
@@ -190,24 +190,35 @@ signflow's durable state lives in PostgreSQL across a `signing` schema (signing 
 | Procedure | Purpose |
 |---|---|
 | `signing.save_job` | Persist the slot↔job mapping (+ `login_method`, `loa`) before the redirect |
-| `signing.reconcile_job` | Idempotently advance a job's state (provider state, then conductor-terminal `COMPLETED`) |
-| `signing.get_job` | Read one job (ownership + on-behalf subject resolution) |
-| `signing.insert_signature` | Record an applied signature (the signature record) |
+| `signing.reconcile_job` | Idempotently advance a job's state and answer the state that stands: `COMPLETED` and `FAILED` are not left |
+| `signing.get_job` | Read one job (ownership + on-behalf subject resolution), with the ids of its signature record once it has one |
+| `signing.insert_signature` | Record an applied signature (the signature record), one per job, and complete the job |
 | `signing.get_signature` | Read one signature record |
 | `signing.record_validation` | Link a normalized validation result onto a signature record (idempotent) |
+| `signing.end_job` | End a signing that was cancelled, expired or given up: it is not finished, and its chain is free |
+| `signing.claim_finishing` / `release_finishing` | One call at a time finishes a signing, across instances; the claim ends by itself, and the chain stays held past it |
 | `signing.acquire_chain_lock` / `release_chain_lock` / `chain_lock_status` | The PAdES co-sign concurrency gate (single active signer per chain, TTL backstop) |
 | `validation.store_report` | Persist the normalized validation answer, return its id |
 
 **The signature record** is the portal-side truth of one applied signature: the slot and envelope it belongs to, the flow used, the signature format, the signed-document reference (an ASiC-E container id for XAdES, a signed-PDF id for PAdES), the binding evidence (`login_method` + `loa`), and — once validated — a link to the normalized report and the pass/fail verdict.
 
-**The validation report** is the portal's *normalized* answer, not the provider's raw output. The provider relays an upstream validation report verbatim (ETSI EN 319 102-1 status indications via a DSS-shaped envelope); signflow maps it onto a stable field set — an overall verdict (`PASSED` / `INDETERMINATE` / `FAILED`), the signature profile and legal-meaning level (QES / SEAL / AdES), signer identity and serial/registration, signing time, revocation-data time, long-term-validity horizon, the signed-file list, and every signature in a multi-signature container. The **verbatim report is never stored** — only the normalized answer is the durable evidence. Signer identity and serial are persisted in the clear and returned to the owner on request (masking is a UI concern); they are deliberately **kept out of the lean audit event**.
+**The validation report** is the portal's *normalized* answer, not the provider's raw output. The provider relays an upstream validation report verbatim (ETSI EN 319 102-1 status indications via a DSS-shaped envelope); signflow maps it onto a stable field set — an overall verdict (`PASSED` / `INDETERMINATE` / `FAILED`), the signature profile and the level, as the validator's own code (`QESIG`, `QESEAL`, `ADESIG_QC`, `INDETERMINATE_QESIG`, ...), signer identity and serial/registration, signing time, revocation-data time, long-term-validity horizon, the signed-file list, and every signature in a multi-signature container. The **verbatim report is never stored** — only the normalized answer is the durable evidence. Signer identity and serial are persisted in the clear and returned to the owner on request (masking is a UI concern); they are deliberately **kept out of the lean audit event**.
 
 ### Co-signing
 
 An envelope can gather several signatures on one document. The two formats co-sign differently, and signflow enforces the difference from the source document's form (never re-guessing from a client hint):
 
 - **XAdES / ASiC-E — parallel, mergeable.** Each co-signature is computed independently over the container's inner data objects and merged with a keep-latest optimistic CAS. If the chain head advanced under the merge, the already-computed signature is re-submitted onto the new latest (bounded retries); exhausting them surfaces as a recoverable `chainAdvanced` conflict.
-- **PAdES — sequential, not mergeable.** A PDF signature is embedded incrementally, so only one signer may hold a chain at a time. A concurrent signer is refused (`err:signing:inProgress`, 409) and waits on `/api/v1/chain-free`; the lock is refreshed on each status poll, released on finalize/abandon, and expires by TTL as a crash backstop. Once the lock frees, the next signer signs the chain's **current head** (the prior signer's signed PDF, resolved server-side — never a stale client id), and the store **keep-latest supersedes** it in place. The document service's one-signed-PDF-per-chain constraint is the correctness floor beneath this UX gate.
+- **PAdES — sequential, not mergeable.** A PDF signature is embedded incrementally, so only one signer may hold a chain at a time. A concurrent signer is refused (`err:signing:inProgress`, 409) and waits on `/api/v1/chain-free`; the lock is refreshed on each status poll, released as soon as the signing ends (completed, failed, refused, expired, abandoned, or refused for a changed document), and expires by TTL as a crash backstop. A signing that has ended takes no hold again, and ends only its own. An archive timestamp holds a lock of the same kind on its document. Once the lock frees, the next signer signs the chain's **current head** (the prior signer's signed PDF, resolved server-side — never a stale client id), and the store **keep-latest supersedes** it in place. The document service's one-signed-PDF-per-chain constraint is the correctness floor beneath this UX gate.
+
+### An archive timestamp at any time
+
+The timestamp takes a while, and the document can change meanwhile: a co-signature lands. signflow sends the content hash of the bytes it had timestamped, and the document service stores the result only if the document still has it. When it does not, signflow reads the new document and has that one timestamped, twice more at most and only while the time its caller waits allows (110 seconds, no new attempt unless the longest so far still fits; reading and timestamping are cut off after 95 of them, so that storing has the rest). One timestamp of a document is made at a time: a second request meanwhile is `409` `err:signing:inProgress`; then `409` `err:document:chainAdvanced`. A signed PDF is held to the same rule: it is stored only over the document whose hash the signing provider reports as signed, else `409` `err:document:chainAdvanced`. A result that is not the same document is refused by the document service (`422` `err:document:notTheSameDocument`) and the old bytes stay.
+
+### Refusals and failures
+
+- **An archive timestamp** the trust service refuses answers `422` with the signing provider's code (`err:signing:providerRefused` or one from its message list) and the trust service's message as `detail`. Whoever renders the public answer has to mark that `detail` public itself: the mark does not travel between services.
+- **A signing** fails in the background: the status answer carries `error.code` and, for a refusal, `error.providerMessage`, on every later poll too, for as long as the signing provider holds the job. After that, or when it cannot be asked, the code is `err:signing:failed`. Nothing of this is stored.
 
 ---
 

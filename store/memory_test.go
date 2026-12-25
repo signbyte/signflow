@@ -47,7 +47,14 @@ func TestMemoryReconcileJobUpdatesState(t *testing.T) {
 	ctx := context.Background()
 
 	qt.Assert(t, qt.IsNil(m.SaveJob(ctx, SaveJobInput{JobID: "job-1"})))
-	qt.Assert(t, qt.IsNil(m.ReconcileJob(ctx, "job-1", "COMPLETED")))
+	standing, err := m.ReconcileJob(ctx, "job-1", "COMPLETED")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(standing, "COMPLETED"))
+
+	// A final state is not left.
+	standing, err = m.ReconcileJob(ctx, "job-1", "SIGNING")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(standing, "COMPLETED"))
 
 	job, err := m.GetJob(ctx, "job-1")
 	qt.Assert(t, qt.IsNil(err))
@@ -57,7 +64,7 @@ func TestMemoryReconcileJobUpdatesState(t *testing.T) {
 func TestMemoryReconcileJobNotFound(t *testing.T) {
 	m := NewMemory()
 
-	err := m.ReconcileJob(context.Background(), "missing", "COMPLETED")
+	_, err := m.ReconcileJob(context.Background(), "missing", "COMPLETED")
 	qt.Assert(t, qt.ErrorIs(err, ErrNotFound))
 }
 
@@ -173,4 +180,21 @@ func TestMemoryPingAlwaysSucceeds(t *testing.T) {
 func TestMemoryCloseIsNoOp(t *testing.T) {
 	m := NewMemory()
 	m.Close() // must not panic
+}
+
+// A claim of the finishing holds the document at least as long as it runs.
+func TestMemoryAFinishingClaimKeepsTheChainHeld(t *testing.T) {
+	m := NewMemory()
+	ctx := context.Background()
+
+	ok, err := m.AcquireChainLock(ctx, "env", "s1", "", 1, "")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsTrue(ok))
+	qt.Assert(t, qt.IsNil(m.SaveJob(ctx, SaveJobInput{JobID: "job", EnvelopeID: "env", SlotID: "s1", SigFormat: "PAdES"})))
+
+	claim, err := m.ClaimFinishing(ctx, "job", "c1", 300)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsTrue(claim.Claimed))
+
+	qt.Check(t, qt.IsTrue(m.locks["env"].expires.After(m.ends["job"].claimed)))
 }

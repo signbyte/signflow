@@ -17,13 +17,27 @@ type Memory struct {
 	sigs    map[string]*Signature
 	reports map[string]ReportInput
 	locks   map[string]memLock
+	ends    map[string]memEnd
 }
 
-// memLock is one in-memory chain lock: the owning slot + its expiry.
+// memLock is one in-memory chain lock: the owning slot, the job whose hold it is
+// (empty until the job is saved) and its expiry.
 type memLock struct {
 	slot    string
+	job     string
 	expires time.Time
 }
+
+// memEnd is what a job carries beside its row: its end and its finishing claim.
+type memEnd struct {
+	ended   bool
+	claim   string
+	claimed time.Time // the claim runs until then
+}
+
+// finishingGrace is how much longer than a claim of the finishing the job's hold
+// on its chain lasts: the time for another read to take the finishing over.
+const finishingGrace = time.Minute
 
 // NewMemory returns an empty in-memory store.
 func NewMemory() *Memory {
@@ -32,6 +46,7 @@ func NewMemory() *Memory {
 		sigs:    make(map[string]*Signature),
 		reports: make(map[string]ReportInput),
 		locks:   make(map[string]memLock),
+		ends:    make(map[string]memEnd),
 	}
 }
 
@@ -54,12 +69,50 @@ func (m *Memory) SaveJob(_ context.Context, in SaveJobInput) error {
 		CallerSub: in.CallerSub, LoginMethod: in.LoginMethod, LoA: in.LoA,
 		CreatedAt: now, UpdatedAt: now,
 	}
+	if cur, ok := m.locks[in.EnvelopeID]; ok && in.SigFormat == "PAdES" && cur.slot == in.SlotID {
+		cur.job = in.JobID
+		m.locks[in.EnvelopeID] = cur
+	}
 
 	return nil
 }
 
-// ReconcileJob updates a job's state, or ErrNotFound if absent.
-func (m *Memory) ReconcileJob(_ context.Context, jobID, state string) error {
+// ReconcileJob updates a job's state unless it is final, and answers the state
+// that stands; ErrNotFound if absent.
+func (m *Memory) ReconcileJob(_ context.Context, jobID, state string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return "", ErrNotFound
+	}
+	if !Final(j.State) {
+		j.State = state
+		j.UpdatedAt = time.Now().UTC()
+		if Final(state) {
+			m.end(j)
+		}
+	}
+
+	return j.State, nil
+}
+
+// end marks a job ended and frees its hold; the caller holds the mutex.
+func (m *Memory) end(j *Job) {
+	e := m.ends[j.JobID]
+	e.ended = true
+	m.ends[j.JobID] = e
+	if cur, ok := m.locks[j.EnvelopeID]; ok && cur.job == j.JobID {
+		delete(m.locks, j.EnvelopeID)
+	}
+}
+
+// ended reports whether a job is over; the caller holds the mutex.
+func (m *Memory) ended(j *Job) bool { return m.ends[j.JobID].ended || Final(j.State) }
+
+// EndJob marks a job ended and frees its hold, or ErrNotFound.
+func (m *Memory) EndJob(_ context.Context, jobID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -67,8 +120,47 @@ func (m *Memory) ReconcileJob(_ context.Context, jobID, state string) error {
 	if !ok {
 		return ErrNotFound
 	}
-	j.State = state
-	j.UpdatedAt = time.Now().UTC()
+	m.end(j)
+
+	return nil
+}
+
+// ClaimFinishing claims a job's finishing unless it has ended or a claim runs.
+func (m *Memory) ClaimFinishing(_ context.Context, jobID, claimID string, ttlSeconds int) (FinishClaim, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return FinishClaim{}, ErrNotFound
+	}
+	e, now := m.ends[jobID], time.Now()
+	if m.ended(j) {
+		return FinishClaim{State: j.State, Ended: true}, nil
+	}
+	if e.claim != "" && e.claimed.After(now) {
+		return FinishClaim{State: j.State}, nil
+	}
+	e.claim, e.claimed = claimID, now.Add(time.Duration(ttlSeconds)*time.Second)
+	m.ends[jobID] = e
+	held := e.claimed.Add(finishingGrace)
+	if cur, ok := m.locks[j.EnvelopeID]; ok && cur.job == jobID && cur.expires.Before(held) {
+		cur.expires = held
+		m.locks[j.EnvelopeID] = cur
+	}
+
+	return FinishClaim{Claimed: true, State: j.State}, nil
+}
+
+// ReleaseFinishing drops the caller's own claim.
+func (m *Memory) ReleaseFinishing(_ context.Context, jobID, claimID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if e, ok := m.ends[jobID]; ok && e.claim == claimID {
+		e.claim = ""
+		m.ends[jobID] = e
+	}
 
 	return nil
 }
@@ -83,11 +175,17 @@ func (m *Memory) GetJob(_ context.Context, jobID string) (*Job, error) {
 		return nil, ErrNotFound
 	}
 	cp := *j
+	for _, sig := range m.sigs {
+		if sig.JobID == jobID {
+			cp.SignatureID, cp.SignedDocumentRef = sig.ID, sig.SignedDocumentRef
+		}
+	}
 
 	return &cp, nil
 }
 
-// InsertSignature records a signature and returns a fresh ULID.
+// InsertSignature records a signature, completes its job and returns a fresh
+// ULID; ErrDuplicate if the job has its record.
 func (m *Memory) InsertSignature(_ context.Context, in SignatureInput) (string, error) {
 	id := ulid.Make().String()
 	presv := in.PreservationClass
@@ -95,6 +193,13 @@ func (m *Memory) InsertSignature(_ context.Context, in SignatureInput) (string, 
 		presv = "none"
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, sig := range m.sigs {
+		if sig.JobID == in.JobID {
+			return "", ErrDuplicate
+		}
+	}
 	m.sigs[id] = &Signature{
 		ID: id, JobID: in.JobID, EnvelopeID: in.EnvelopeID, SlotID: in.SlotID,
 		FlowUsed: in.FlowUsed, SigFormat: in.SigFormat, Level: in.Level,
@@ -102,7 +207,14 @@ func (m *Memory) InsertSignature(_ context.Context, in SignatureInput) (string, 
 		Validated: in.Validated, ValidationID: in.ValidationID, PreservationClass: presv,
 		LoginMethod: in.LoginMethod, LoA: in.LoA,
 	}
-	m.mu.Unlock()
+	if j, ok := m.jobs[in.JobID]; ok {
+		j.State = StateCompleted
+		j.UpdatedAt = time.Now().UTC()
+		m.end(j)
+		e := m.ends[in.JobID]
+		e.claim = ""
+		m.ends[in.JobID] = e
+	}
 
 	return id, nil
 }
@@ -150,8 +262,9 @@ func (m *Memory) StoreReport(_ context.Context, in ReportInput) (string, error) 
 }
 
 // AcquireChainLock claims the chain's active-signer slot; another slot holding an
-// unexpired lock is refused (acquired=false). The caller's own slot re-acquires.
-func (m *Memory) AcquireChainLock(_ context.Context, chainKey, holderSlot, _ string, ttlSeconds int) (bool, error) {
+// unexpired lock is refused (acquired=false). The caller's own slot re-acquires,
+// by the rules for a jobID in Store.
+func (m *Memory) AcquireChainLock(_ context.Context, chainKey, holderSlot, _ string, ttlSeconds int, jobID string) (bool, error) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 300
 	}
@@ -159,10 +272,19 @@ func (m *Memory) AcquireChainLock(_ context.Context, chainKey, holderSlot, _ str
 	defer m.mu.Unlock()
 
 	now := time.Now().UTC()
-	if cur, ok := m.locks[chainKey]; ok && cur.expires.After(now) && cur.slot != holderSlot {
+	for key, l := range m.locks {
+		if l.expires.Before(now) {
+			delete(m.locks, key)
+		}
+	}
+	if j, ok := m.jobs[jobID]; ok && m.ended(j) {
 		return false, nil
 	}
-	m.locks[chainKey] = memLock{slot: holderSlot, expires: now.Add(time.Duration(ttlSeconds) * time.Second)}
+	if cur, ok := m.locks[chainKey]; ok &&
+		(cur.slot != holderSlot || (jobID != "" && cur.job != "" && cur.job != jobID)) {
+		return false, nil
+	}
+	m.locks[chainKey] = memLock{slot: holderSlot, job: jobID, expires: now.Add(time.Duration(ttlSeconds) * time.Second)}
 
 	return true, nil
 }
