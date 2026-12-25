@@ -7,8 +7,9 @@ runs the service or integrates against it.
 
 ### Changed
 
-- **go-platform-kit v1.17.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
+- **go-platform-kit v1.18.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
   sign-in parameters read `[REDACTED]`; their names stay.
+  A request's trace no longer carries the caller's address; the request log keeps it (`source.ip`).
 - **`level` in a validation answer is the validator's own code** (`QESIG`, `QESEAL`, `ADESIG_QC`,
   `INDETERMINATE_QESIG`, ...), on each signature and at the top; it was a label (`QES`, `SEAL`, `AdES`).
   A caller that compares or shows it has to take the codes. Answers stored before keep their labels.

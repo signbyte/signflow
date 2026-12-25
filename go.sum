@@ -35,8 +35,8 @@ github.com/gmb-lib/go-authbyte v0.55.0 h1:A4ZyCE3WEudvbHETgzFnOmHiVwL39as/tVOTmg
 github.com/gmb-lib/go-authbyte v0.55.0/go.mod h1:yVRdtc3v97dy69wPC3Tyn613RK7kK2gn6ajLIlRa3KU=
 github.com/gmb-lib/go-eidas-audit/v2 v2.0.0 h1:/nOopqCkyM98tlDNcHKl27ED25muRYDI3MYwb1r0kt0=
 github.com/gmb-lib/go-eidas-audit/v2 v2.0.0/go.mod h1:XkwlkHWOIYzQcXR24u6nYNpNia95ewhakRljN0ODggE=
-github.com/gmb-lib/go-platform-kit v1.17.0 h1:aGM6olj6nFqt/YFfxEVqILshntHfy0E9E8zNULF2S64=
-github.com/gmb-lib/go-platform-kit v1.17.0/go.mod h1:4B8R7xZTYUg5GR0PKeQXdv+mRcA2iMJmtO1cHILFtP4=
+github.com/gmb-lib/go-platform-kit v1.18.0 h1:OlSA69+KTsQQMGmofvpIgYehfqkhL0FO0RQwExoY7bY=
+github.com/gmb-lib/go-platform-kit v1.18.0/go.mod h1:4B8R7xZTYUg5GR0PKeQXdv+mRcA2iMJmtO1cHILFtP4=
 github.com/gmb-lib/go-validation-answer/v2 v2.0.0 h1:XS6Bn+1Vyln0LtTLif26JHpOZwzEbSVs0Uz9Cu/SXA4=
 github.com/gmb-lib/go-validation-answer/v2 v2.0.0/go.mod h1:d7OsTPRdg/QjXlRcuH+g5ub5oQqp3Mc8CwM9U8jK04w=
 github.com/go-jose/go-jose/v4 v4.1.9 h1:pKfeQkig1NmgK4hJrZYXLEYURXfoJB61Larw0uIW4gY=

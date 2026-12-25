@@ -7,7 +7,7 @@ require (
 	azugo.io/core v0.52.3
 	github.com/gmb-lib/go-authbyte v0.55.0
 	github.com/gmb-lib/go-eidas-audit/v2 v2.0.0
-	github.com/gmb-lib/go-platform-kit v1.17.0
+	github.com/gmb-lib/go-platform-kit v1.18.0
 	github.com/gmb-lib/go-validation-answer/v2 v2.0.0
 	github.com/go-quicktest/qt v1.102.0
 	github.com/jackc/pgx/v5 v5.13.0
