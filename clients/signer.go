@@ -116,6 +116,18 @@ type DocRef struct {
 	DigestAlgorithm string `json:"digestAlgorithm,omitempty"`
 	State           string `json:"state,omitempty"`
 	DownloadURL     string `json:"downloadUrl,omitempty"`
+	// DocumentHash (status) is the SHA-256 (base64) of the file the job was given
+	// to sign; empty when the provider does not know it.
+	DocumentHash string `json:"documentHash,omitempty"`
+	// Error (status) says why a document failed.
+	Error *DocError `json:"error,omitempty"`
+}
+
+// DocError is why one document of a job failed: an err:domain:reason code and,
+// for a refusal by the trust service, its own message.
+type DocError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type authorization struct {
@@ -318,18 +330,18 @@ func (s *Signer) Archive(ctx context.Context, signed []byte, filename, authCert 
 
 	url := s.baseURL + "/api/v1/archive-timestamps"
 
-	hdr := http.Header{}
+	hdr := documentHeader()
 	hdr.Set("Content-Type", contentType)
 
-	resp, err := s.doer.DoServiceWithTimeout(ctx, slowOpTimeout, s.audience, scopeSignWrite, http.MethodPost, url, hdr, body)
+	ctx, cancel := context.WithTimeout(ctx, slowOpTimeout)
+	defer cancel()
+
+	resp, err := s.doer.DoServiceStream(ctx, s.audience, scopeSignWrite, http.MethodPost, url, hdr, body)
 	if err != nil {
 		return nil, fmt.Errorf("signer: archive: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &HTTPError{Service: "signer", StatusCode: resp.StatusCode, Body: string(resp.Body)}
-	}
 
-	return resp.Body, nil
+	return readDocument("signer", resp)
 }
 
 // Download fetches the signed document bytes for a completed signature. For
@@ -343,13 +355,13 @@ func (s *Signer) Download(ctx context.Context, jobID, docID, sigFormat string) (
 		url += "?container=asice"
 	}
 
-	resp, err := s.doer.DoService(ctx, s.audience, scopeSignRead, http.MethodGet, url, nil, nil)
+	ctx, cancel := context.WithTimeout(ctx, documentReadTimeout)
+	defer cancel()
+
+	resp, err := s.doer.DoServiceStream(ctx, s.audience, scopeSignRead, http.MethodGet, url, documentHeader(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("signer: download: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &HTTPError{Service: "signer", StatusCode: resp.StatusCode, Body: string(resp.Body)}
-	}
 
-	return resp.Body, nil
+	return readDocument("signer", resp)
 }

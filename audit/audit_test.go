@@ -13,7 +13,7 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/gmb-lib/go-eidas-audit/eidas"
+	"github.com/gmb-lib/go-eidas-audit/v2/eidas"
 	"github.com/gmb-lib/go-platform-kit/broker"
 )
 
@@ -165,4 +165,25 @@ func TestEmitFailureIsLoggedNotPropagated(t *testing.T) {
 		}
 	}
 	qt.Assert(t, qt.IsTrue(found))
+}
+
+// The validation event carries the validator's level code as it is, and has no
+// such attribute when the validator gave none.
+func TestValidationPerformedCarriesTheLevel(t *testing.T) {
+	transport := &fakeTransport{}
+	r := New(newTestEmitter(transport, nil), nil)
+
+	withCtx(t, func(ctx *azugo.Context) {
+		r.ValidationPerformed(ctx, Validation{CallerSub: "u1", DocumentID: "doc-1", Level: "INDETERMINATE_QESIG"})
+		r.ValidationPerformed(ctx, Validation{CallerSub: "u1", DocumentID: "doc-1"})
+	})
+
+	qt.Assert(t, qt.HasLen(transport.published, 2))
+
+	var with, without broker.Envelope
+	qt.Assert(t, qt.IsNil(json.Unmarshal(transport.published[0].payload, &with)))
+	qt.Assert(t, qt.IsNil(json.Unmarshal(transport.published[1].payload, &without)))
+	qt.Check(t, qt.Equals(with.Attributes["signature_level"], any("INDETERMINATE_QESIG")))
+	_, present := without.Attributes["signature_level"]
+	qt.Check(t, qt.IsFalse(present))
 }

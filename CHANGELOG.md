@@ -3,6 +3,76 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.5.1
+
+### Changed
+
+- **go-platform-kit v1.18.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
+  sign-in parameters read `[REDACTED]`; their names stay.
+  A request's trace no longer carries the caller's address; the request log keeps it (`source.ip`).
+- **`level` in a validation answer is the validator's own code** (`QESIG`, `QESEAL`, `ADESIG_QC`,
+  `INDETERMINATE_QESIG`, ...), on each signature and at the top; it was a label (`QES`, `SEAL`, `AdES`).
+  A caller that compares or shows it has to take the codes. Answers stored before keep their labels.
+  go-validation-answer v2.0.0.
+- **The validation evidence records the level found:** `signing.validation` carries `signature_level` with
+  that code, and has no such attribute when the validator gave none. go-eidas-audit v2.0.0.
+- **A failed signing says why.** The status answer in state `FAILED` carries `error: {code,
+  providerMessage}`; `providerMessage` is there only for the trust service's refusal. A later poll asks the
+  signing provider again and answers `err:signing:failed` once it cannot say.
+- **A refused archive timestamp** reaches the caller as `422` with the signing provider's code and the trust
+  service's message as `detail`.
+- **Needs the signing provider and the document service of the same release:** the status answer's
+  `documents[].error` and `documentHash`, and the `expectedHash` field of `/signed` and `/archived`. Without
+  them a failed signing reads `err:signing:failed` and a replacement is not checked against the hash.
+- **A conflict from the document service counts as a changed document only for `chainAdvanced` and
+  `headMoved`.** Any other `409` now reaches the caller under its own code, where it read
+  `err:document:chainAdvanced`.
+
+### Fixed
+
+- **Needs the database of the same release: apply it first.** signflow calls procedures and columns it adds.
+- **Two status reads of one signing at once record one signature.** One call finishes the signing; another
+  one meanwhile holds its long poll and answers the state (`READY`, then `COMPLETED`). A status read that
+  was answered late no longer leads to a second record either. Every `COMPLETED` answer carries
+  `signatureId` and `containerId`, also to a read that did not finish the signing.
+- **A signature being stored is carried through when the service stops or the request is cancelled**, with
+  four minutes to do it in. On a stop the service waits for requests in flight, up to
+  `SERVER_SHUTDOWN_TIMEOUT` (30 seconds by default), and only then closes its store. A finishing longer
+  than that ends with the process: a status read takes it up once its five-minute claim has run out, and
+  a PDF stays held for the signer until a minute after that.
+- **A PDF signing that has ended lets go of the document at once:** failed, refused, expired at the signing
+  provider, refused for a changed document, cancelled or completed. Before, the next signer could be told for
+  up to five minutes that somebody was signing.
+- **A cancelled signing is not finished.** When the provider reports it ready later, the status answers
+  `FAILED` with `err:signing:failed`.
+- **An archive timestamp ends within the time its caller waits.** Reading and timestamping share one deadline,
+  95 seconds, and the store has the 15 seconds left of 110. A second request for the same document while one is
+  under way is refused with `409` `err:signing:inProgress`, where it added a second timestamp.
+- **A service beneath that does not answer in time** is answered as `504` `err:upstream:unavailable`, where it
+  was `500` `err:signing:internal`.
+- **`envelopeId` may not contain `:`** when a signing is begun.
+- **An archive timestamp added while others are signing loses no signature.** The result is stored only over
+  the bytes that were timestamped; a document that changed meanwhile is timestamped again (three attempts at
+  most), then `409` `err:document:chainAdvanced`. A signed PDF likewise replaces only the document it was
+  signed on.
+- **Documents larger than 16 MiB can be validated, signed and archive-timestamped.** Reading a document from the
+  document service, or a signed or archive-timestamped document from the signing provider, failed with `500`
+  `err:signing:internal` above 16 MiB, although uploads up to 25 MiB are accepted. An answer longer than 64 MiB, or
+  shorter than its declared length, still fails so and is never cut. Validation and archive timestamps stay within the
+  signing provider's own limit for one file (25 MiB by default). Each such read has 90 seconds, the body included
+  (reading a document and fetching a signed one had 15). Nothing to configure; signflow holds the document in memory
+  while it passes it on, a few times its size, so set its memory limit with that in mind.
+- **A PDF to be signed, or a document to be archive-timestamped, of more than 24 MiB is refused before the provider is
+  asked:** `413` `err:document:fileTooLarge`. What signing adds could take it over the document service's limit for one
+  file, and the finished signature would then be refused.
+
+### Changed
+
+- **go-authbyte v0.55.0** (was v0.54.0) and **go-platform-kit v1.16.1** (was v1.16.0): the API takes only a token typed as
+  an access token (`at+jwt`; authbyte types its own so since v0.3.0) and refuses any other with `401`. While the
+  authorization server's keys cannot be fetched, a request is answered `503`, no longer `401`. A client error with no
+  title of its own carries its status's name instead of "Internal server error".
+
 ## v0.5.0
 
 ### Changed

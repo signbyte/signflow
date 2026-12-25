@@ -1,6 +1,7 @@
 package signflow
 
 import (
+	"context"
 	"testing"
 
 	"github.com/go-quicktest/qt"
@@ -52,4 +53,31 @@ func TestSetConductorInjectsConductor(t *testing.T) {
 	c := orchestrator.New(store.NewMemory(), nil, nil, nil)
 	app.SetConductor(c)
 	qt.Assert(t, qt.Equals(app.Conductor(), c))
+}
+
+// stopOrder records the order in which the parts of the app are stopped.
+type stopOrder struct {
+	store.Store
+	seen []string
+}
+
+func (s *stopOrder) Close() { s.seen = append(s.seen, "store") }
+
+type stoppedTask struct{ order *stopOrder }
+
+func (stoppedTask) Name() string                { return "stopped-task" }
+func (stoppedTask) Start(context.Context) error { return nil }
+func (s stoppedTask) Stop()                     { s.order.seen = append(s.order.seen, "server") }
+
+// A request in flight still writes to the store while the server is shutting
+// down, so the store is closed after it.
+func TestStopClosesTheStoreAfterTheServer(t *testing.T) {
+	app := TestApp(t)
+	order := &stopOrder{Store: app.store}
+	app.store = order
+	qt.Assert(t, qt.IsNil(app.AddTask(stoppedTask{order})))
+
+	app.Stop()
+
+	qt.Check(t, qt.DeepEquals(order.seen, []string{"server", "store"}))
 }

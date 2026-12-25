@@ -1,10 +1,14 @@
 package routes
 
-import "azugo.io/azugo"
+import (
+	"azugo.io/azugo"
+
+	"github.com/signbyte/signflow/orchestrator"
+)
 
 // createSigningRequest is the body of POST /api/v1/signings.
 type createSigningRequest struct {
-	EnvelopeID string `json:"envelopeId" validate:"required"`
+	EnvelopeID string `json:"envelopeId" validate:"required,excludes=:"`
 	SlotID     string `json:"slotId" validate:"required"`
 	Flow       string `json:"flow" validate:"required,oneof=webEid legacyEid eidScan eparakstsMobile eparakstsMobileEseal cscEidScan cscEidPlugin"`
 	SigFormat  string `json:"sigFormat" validate:"required,oneof=PAdES XAdES"`
@@ -78,6 +82,8 @@ type signingResponse struct {
 	Documents           []digestRef `json:"documents,omitempty"`
 	ContainerID         string      `json:"containerId,omitempty"`
 	SignatureID         string      `json:"signatureId,omitempty"`
+	// Error says why the signing failed; present only in state FAILED.
+	Error *orchestrator.SigningError `json:"error,omitempty"`
 }
 
 // chainFreeResponse is the body of GET /api/v1/chain-free: whether the chain's

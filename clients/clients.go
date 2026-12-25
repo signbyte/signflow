@@ -21,12 +21,15 @@ import (
 // (DoService) or on behalf of an end user via token exchange (DoServiceOnBehalf).
 // DoServiceWithTimeout carries a per-call overall timeout for operations that
 // legitimately outlast the client's default ceiling (a long-term-archival
-// validation runs tens of seconds upstream). *authclient.Client satisfies it;
-// tests inject a stub.
+// validation runs tens of seconds upstream). The two *Stream forms hand the
+// answer's body over unread, for the calls that answer a document's bytes.
+// *authclient.Client satisfies it; tests inject a stub.
 type Doer interface {
 	DoService(ctx context.Context, audience, scope, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.BackgroundResponse, error)
 	DoServiceWithTimeout(ctx context.Context, timeout time.Duration, audience, scope, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.BackgroundResponse, error)
 	DoServiceOnBehalf(ctx context.Context, audience, scope, subjectSub, subjectToken, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.BackgroundResponse, error)
+	DoServiceStream(ctx context.Context, audience, scope, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.StreamResponse, error)
+	DoServiceOnBehalfStream(ctx context.Context, audience, scope, subjectSub, subjectToken, method, fullURL string, reqHeader http.Header, body []byte) (*authclient.StreamResponse, error)
 }
 
 // OnBehalf carries the end-user identity a document call acts for: the user's

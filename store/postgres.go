@@ -118,8 +118,51 @@ func (p *Postgres) SaveJob(ctx context.Context, in SaveJobInput) error {
 }
 
 // ReconcileJob idempotently updates a job's state via signing.reconcile_job.
-func (p *Postgres) ReconcileJob(ctx context.Context, jobID, state string) error {
-	_, err := p.call(ctx, "signing.reconcile_job", map[string]any{"job_id": jobID, "state": state})
+func (p *Postgres) ReconcileJob(ctx context.Context, jobID, state string) (string, error) {
+	data, err := p.call(ctx, "signing.reconcile_job", map[string]any{"job_id": jobID, "state": state})
+	if err != nil {
+		return "", err
+	}
+
+	var res struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(data, &res); err != nil {
+		return "", fmt.Errorf("store: reconcile_job: decode: %w", err)
+	}
+
+	return res.State, nil
+}
+
+// EndJob ends a job via signing.end_job.
+func (p *Postgres) EndJob(ctx context.Context, jobID string) error {
+	_, err := p.call(ctx, "signing.end_job", map[string]any{"job_id": jobID})
+
+	return err
+}
+
+// ClaimFinishing claims a job's finishing via signing.claim_finishing.
+func (p *Postgres) ClaimFinishing(ctx context.Context, jobID, claimID string, ttlSeconds int) (FinishClaim, error) {
+	var res FinishClaim
+
+	data, err := p.call(ctx, "signing.claim_finishing", map[string]any{
+		"job_id":      jobID,
+		"claim_id":    claimID,
+		"ttl_seconds": ttlSeconds,
+	})
+	if err != nil {
+		return res, err
+	}
+	if err := json.Unmarshal(data, &res); err != nil {
+		return res, fmt.Errorf("store: claim_finishing: decode: %w", err)
+	}
+
+	return res, nil
+}
+
+// ReleaseFinishing gives a claim back via signing.release_finishing.
+func (p *Postgres) ReleaseFinishing(ctx context.Context, jobID, claimID string) error {
+	_, err := p.call(ctx, "signing.release_finishing", map[string]any{"job_id": jobID, "claim_id": claimID})
 
 	return err
 }
@@ -223,12 +266,13 @@ func (p *Postgres) StoreReport(ctx context.Context, in ReportInput) (string, err
 }
 
 // AcquireChainLock claims the chain's active-signer slot via signing.acquire_chain_lock.
-func (p *Postgres) AcquireChainLock(ctx context.Context, chainKey, holderSlot, holderRef string, ttlSeconds int) (bool, error) {
+func (p *Postgres) AcquireChainLock(ctx context.Context, chainKey, holderSlot, holderRef string, ttlSeconds int, jobID string) (bool, error) {
 	body := map[string]any{
 		"chain_key":   chainKey,
 		"holder_slot": holderSlot,
 	}
 	putOpt(body, "holder_ref", holderRef)
+	putOpt(body, "job_id", jobID)
 	if ttlSeconds > 0 {
 		body["ttl_seconds"] = ttlSeconds
 	}

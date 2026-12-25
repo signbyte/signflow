@@ -17,9 +17,29 @@ import (
 var (
 	// ErrNotFound is returned when a job is absent.
 	ErrNotFound = errors.New("signing: not found")
-	// ErrDuplicate is returned when a job_id is already mapped.
-	ErrDuplicate = errors.New("signing: job already exists")
+	// ErrDuplicate is returned when a job_id is already mapped, or has its
+	// signature record.
+	ErrDuplicate = errors.New("signing: already exists")
 )
+
+// The final states of a job: a later write of another state changes nothing.
+const (
+	StateCompleted = "COMPLETED"
+	StateFailed    = "FAILED"
+)
+
+// Final reports whether a state is one a job does not leave.
+func Final(state string) bool { return state == StateCompleted || state == StateFailed }
+
+// FinishClaim is the answer to a claim of a job's finishing.
+type FinishClaim struct {
+	// Claimed reports that the finishing is this call's to do.
+	Claimed bool `json:"claimed"`
+	// State is the job's stored state.
+	State string `json:"state"`
+	// Ended reports that the signing is over and will not be finished.
+	Ended bool `json:"ended"`
+}
 
 // Job is one signing_job row: the slot↔eparaksts-signer jobId mapping persisted
 // across the user-driven redirect.
@@ -35,6 +55,10 @@ type Job struct {
 	LoA         string    `json:"loa,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	// SignatureID and SignedDocumentRef are those of the job's signature record,
+	// empty while it has none.
+	SignatureID       string `json:"signature_id,omitempty"`
+	SignedDocumentRef string `json:"signed_document_ref,omitempty"`
 }
 
 // SaveJobInput is the slot↔job mapping persisted before the redirect. State
@@ -124,12 +148,27 @@ type Store interface {
 	// Returns ErrDuplicate if the job_id is already mapped.
 	SaveJob(ctx context.Context, in SaveJobInput) error
 	// ReconcileJob idempotently updates a job's state on return/callback
-	// (signing.reconcile_job). Returns ErrNotFound if the job is absent.
-	ReconcileJob(ctx context.Context, jobID, state string) error
-	// GetJob reads one job by id (signing.get_job). Returns ErrNotFound if absent.
+	// (signing.reconcile_job) and answers the state that stands: a final state
+	// is not left, and writing one ends the job and frees the chain it holds.
+	// Returns ErrNotFound if the job is absent.
+	ReconcileJob(ctx context.Context, jobID, state string) (standing string, err error)
+	// EndJob marks a signing as over without a final state of the provider's —
+	// cancelled, expired, given up — and frees the chain it holds (signing.end_job).
+	EndJob(ctx context.Context, jobID string) error
+	// ClaimFinishing claims the finishing of a signing for one call
+	// (signing.claim_finishing): refused for a job that has ended and while another
+	// claim runs. The claim ends by itself after ttlSeconds. The job's hold on its
+	// chain is made to last past the claim.
+	ClaimFinishing(ctx context.Context, jobID, claimID string, ttlSeconds int) (FinishClaim, error)
+	// ReleaseFinishing gives the caller's claim back (signing.release_finishing).
+	ReleaseFinishing(ctx context.Context, jobID, claimID string) error
+	// GetJob reads one job by id, with the ids of its signature record once it has
+	// one (signing.get_job). Returns ErrNotFound if absent.
 	GetJob(ctx context.Context, jobID string) (*Job, error)
 	// InsertSignature records a signature_record (signing.insert_signature) and
-	// returns its assigned ULID id.
+	// returns its assigned ULID id. In the same transaction the job is completed,
+	// its claim dropped and its chain freed. Returns ErrDuplicate if the job has
+	// its record already.
 	InsertSignature(ctx context.Context, in SignatureInput) (id string, err error)
 	// GetSignature reads one signature_record by id (signing.get_signature).
 	// Returns ErrNotFound if absent.
@@ -147,8 +186,11 @@ type Store interface {
 	// (the PAdES co-sign concurrency gate): acquired=true when the chain is free, its
 	// lock has expired, or the caller's own slot already holds it; false when another
 	// slot holds an unexpired lock. holderRef is observability only; ttlSeconds is the
-	// abandonment backstop (<=0 → the procedure default).
-	AcquireChainLock(ctx context.Context, chainKey, holderSlot, holderRef string, ttlSeconds int) (acquired bool, err error)
+	// abandonment backstop (<=0 → the procedure default). A jobID names the signing
+	// in flight whose hold is refreshed: nothing is given to a job that has ended,
+	// nor taken from another job of the slot. It is empty when a signing begins;
+	// SaveJob then gives the hold to the job.
+	AcquireChainLock(ctx context.Context, chainKey, holderSlot, holderRef string, ttlSeconds int, jobID string) (acquired bool, err error)
 	// ReleaseChainLock releases the caller's own hold on a chain (a no-op if another
 	// slot took it over after a TTL expiry).
 	ReleaseChainLock(ctx context.Context, chainKey, holderSlot string) error

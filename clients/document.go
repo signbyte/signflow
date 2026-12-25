@@ -115,15 +115,15 @@ func (c *Documents) Content(ctx context.Context, id string, obo OnBehalf) ([]byt
 	// (an undeclared consumer fails closed under the freeze).
 	url := fmt.Sprintf("%s/api/v1/documents/%s/content?conduit=signing", c.baseURL, id)
 
-	resp, err := c.doer.DoServiceOnBehalf(ctx, c.audience, scopeDocRead, obo.Sub, obo.Token, http.MethodGet, url, nil, nil)
+	ctx, cancel := context.WithTimeout(ctx, documentReadTimeout)
+	defer cancel()
+
+	resp, err := c.doer.DoServiceOnBehalfStream(ctx, c.audience, scopeDocRead, obo.Sub, obo.Token, http.MethodGet, url, documentHeader(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("document: content: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &HTTPError{Service: "document", StatusCode: resp.StatusCode, Body: string(resp.Body)}
-	}
 
-	return resp.Body, nil
+	return readDocument("document", resp)
 }
 
 // DataObjects fetches a container's inner data objects (name + canonical digest)
@@ -154,12 +154,18 @@ type SignedDoc struct {
 // is no container to assemble; integrity is the embedded signature. Acts on behalf
 // of the signing user. A concurrent second signed document surfaces as
 // chain-advanced (an embedded PDF signature can't be merged — re-sign the current).
-func (c *Documents) StoreSignedDocument(ctx context.Context, parentID string, signed []byte, mime, filename string, obo OnBehalf) (*SignedDoc, error) {
+// expectedHash, when known, is the content hash of the document the signature was
+// made on: the document service stores nothing if the head has another one.
+func (c *Documents) StoreSignedDocument(ctx context.Context, parentID string, signed []byte, mime, filename, expectedHash string, obo OnBehalf) (*SignedDoc, error) {
 	if filename == "" {
 		filename = "signed.pdf"
 	}
 
-	body, contentType, err := multipartFileFields("signed", filename, signed, map[string]string{"mime": mime})
+	fields := map[string]string{"mime": mime}
+	if expectedHash != "" {
+		fields["expectedHash"] = expectedHash
+	}
+	body, contentType, err := multipartFileFields("signed", filename, signed, fields)
 	if err != nil {
 		return nil, fmt.Errorf("document: build signed multipart: %w", err)
 	}
@@ -185,15 +191,19 @@ type ArchivedDoc struct {
 
 // StoreArchived replaces a signed head's bytes in place with its
 // archive-timestamped form (B-LT → B-LTA): the same document, refreshed — never
-// a new row. Acts on behalf of the user; the document service CAS-guards the
-// swap, so a concurrent co-sign surfaces as chain-advanced and the caller
-// retries on the new head.
-func (c *Documents) StoreArchived(ctx context.Context, id string, archived []byte, filename string, obo OnBehalf) (*ArchivedDoc, error) {
+// a new row. Acts on behalf of the user. expectedHash is the content hash of the
+// document that was timestamped: if the document no longer has it, nothing is
+// stored (409) and the caller reads and timestamps the new one.
+func (c *Documents) StoreArchived(ctx context.Context, id string, archived []byte, filename, expectedHash string, obo OnBehalf) (*ArchivedDoc, error) {
 	if filename == "" {
 		filename = "archived"
 	}
 
-	body, contentType, err := multipartFile("archived", filename, archived)
+	fields := map[string]string{}
+	if expectedHash != "" {
+		fields["expectedHash"] = expectedHash
+	}
+	body, contentType, err := multipartFileFields("archived", filename, archived, fields)
 	if err != nil {
 		return nil, fmt.Errorf("document: build archived multipart: %w", err)
 	}

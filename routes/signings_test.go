@@ -2,17 +2,23 @@ package routes
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 
 	api "github.com/signbyte/signflow"
+	"github.com/signbyte/signflow/audit"
 	"github.com/signbyte/signflow/clients"
 	"github.com/signbyte/signflow/orchestrator"
 	"github.com/signbyte/signflow/store"
 
 	"azugo.io/azugo"
+	"github.com/gmb-lib/go-eidas-audit/v2/eidas"
+	"github.com/gmb-lib/go-platform-kit/broker"
 	"github.com/go-quicktest/qt"
 	"github.com/valyala/fasthttp"
 )
@@ -25,6 +31,10 @@ type stubSigner struct {
 	prep   *clients.PrepareResult
 	status *clients.StatusResult
 	report []byte
+	// archiveErr scripts a refused archive timestamp; statusErr an unreachable
+	// provider.
+	archiveErr error
+	statusErr  *error
 	// lastOpts captures the most recent prepare options (a pointer so the value
 	// receiver writes through), letting a test assert what the route threaded down.
 	lastOpts *clients.PrepareOptions
@@ -38,6 +48,9 @@ func (s stubSigner) Prepare(_ context.Context, _ string, _ []clients.PrepareDoc,
 	return s.prep, nil
 }
 func (s stubSigner) Status(context.Context, string, int) (*clients.StatusResult, error) {
+	if s.statusErr != nil && *s.statusErr != nil {
+		return nil, *s.statusErr
+	}
 	if s.status != nil {
 		return s.status, nil
 	}
@@ -62,13 +75,20 @@ func (s stubSigner) Validate(context.Context, []byte, string) ([]byte, error) {
 }
 
 func (s stubSigner) Archive(_ context.Context, signed []byte, _, _ string) ([]byte, error) {
+	if s.archiveErr != nil {
+		return nil, s.archiveErr
+	}
+
 	return append([]byte("archived:"), signed...), nil
 }
 
-type stubDocs struct{}
+// stubDocs answers as the document service; its error fields script a refusal.
+type stubDocs struct{ archivedErr, signedErr error }
 
 func (stubDocs) Metadata(context.Context, string, clients.OnBehalf) (*clients.Meta, error) {
-	return &clients.Meta{ID: "doc-1", Filename: "c.pdf", ContentHash: "h"}, nil
+	sum := sha256.Sum256([]byte("full-container-bytes"))
+
+	return &clients.Meta{ID: "doc-1", Filename: "c.pdf", ContentHash: base64.StdEncoding.EncodeToString(sum[:])}, nil
 }
 func (stubDocs) DataObjects(context.Context, string, clients.OnBehalf) ([]clients.DataObject, error) {
 	return nil, nil
@@ -76,10 +96,18 @@ func (stubDocs) DataObjects(context.Context, string, clients.OnBehalf) ([]client
 func (stubDocs) Complete(context.Context, string, []byte, clients.OnBehalf) (*clients.Container, error) {
 	return &clients.Container{ContainerID: "cont-1"}, nil
 }
-func (stubDocs) StoreSignedDocument(context.Context, string, []byte, string, string, clients.OnBehalf) (*clients.SignedDoc, error) {
+func (s stubDocs) StoreSignedDocument(context.Context, string, []byte, string, string, string, clients.OnBehalf) (*clients.SignedDoc, error) {
+	if s.signedErr != nil {
+		return nil, s.signedErr
+	}
+
 	return &clients.SignedDoc{SignedDocumentID: "signed-1"}, nil
 }
-func (stubDocs) StoreArchived(_ context.Context, id string, _ []byte, _ string, _ clients.OnBehalf) (*clients.ArchivedDoc, error) {
+func (s stubDocs) StoreArchived(_ context.Context, id string, _ []byte, _, _ string, _ clients.OnBehalf) (*clients.ArchivedDoc, error) {
+	if s.archivedErr != nil {
+		return nil, s.archivedErr
+	}
+
 	return &clients.ArchivedDoc{ID: id, ContentHash: "archived-hash"}, nil
 }
 func (stubDocs) Content(context.Context, string, clients.OnBehalf) ([]byte, error) {
@@ -94,9 +122,13 @@ func appWithConductor(t testing.TB, prep *clients.PrepareResult) *azugo.TestApp 
 }
 
 func appWithSigner(t testing.TB, signer stubSigner) *azugo.TestApp {
+	return appWith(t, signer, stubDocs{})
+}
+
+func appWith(t testing.TB, signer stubSigner, docs stubDocs) *azugo.TestApp {
 	app := api.TestApp(t)
 	qt.Assert(t, qt.IsNil(Init(app)))
-	app.SetConductor(orchestrator.New(store.NewMemory(), signer, stubDocs{}, nil))
+	app.SetConductor(orchestrator.New(store.NewMemory(), signer, docs, nil))
 
 	return azugo.NewTestApp(app.App)
 }
@@ -190,6 +222,21 @@ func TestCreateSigningInvalidBody(t *testing.T) {
 	// azugo maps a request-validation failure to 422 Unprocessable Entity.
 	qt.Assert(t, qt.Equals(resp.StatusCode(), fasthttp.StatusUnprocessableEntity))
 	fasthttp.ReleaseResponse(resp)
+}
+
+// The store's claims are keyed with a ':', so an envelope id that has one is
+// refused.
+func TestCreateSigningRefusesAnEnvelopeIDThatNamesAClaim(t *testing.T) {
+	app := appWithConductor(t, prepareWithURL("job-9", "AWAITING_AUTHORIZATION", ""))
+	app.Start(t)
+	defer app.Stop()
+
+	tc := app.TestClient()
+	body := `{"envelopeId":"finished:job-9","slotId":"s","flow":"eparakstsMobile","sigFormat":"PAdES","documentId":"d"}`
+	resp, err := tc.Post("/api/v1/signings", []byte(body), tc.WithHeader("X-Test-Scopes", "signatures:create"))
+	qt.Assert(t, qt.IsNil(err))
+	defer fasthttp.ReleaseResponse(resp)
+	qt.Assert(t, qt.Equals(resp.StatusCode(), fasthttp.StatusUnprocessableEntity))
 }
 
 // A request body above the framework's 4 MiB default is refused with 413 before
@@ -322,7 +369,7 @@ func TestSigningCompletesThenValidates(t *testing.T) {
 	fasthttp.ReleaseResponse(resp)
 	qt.Assert(t, qt.Equals(v.Verdict, "PASSED"))
 	qt.Assert(t, qt.IsTrue(v.Pass))
-	qt.Assert(t, qt.Equals(v.Level, "QES"))
+	qt.Assert(t, qt.Equals(v.Level, "QESIG"))
 	qt.Assert(t, qt.Equals(v.SignatureID, done.SignatureID))
 }
 
@@ -413,4 +460,101 @@ func prepareWithURL(jobID, state, authorizeURL string) *clients.PrepareResult {
 	}
 
 	return &p
+}
+
+// evidence records what would go to the audit broker.
+type evidence struct{ events []broker.Envelope }
+
+func (e *evidence) Publish(_ context.Context, _, _ string, payload []byte) error {
+	var ev broker.Envelope
+	if err := json.Unmarshal(payload, &ev); err != nil {
+		return err
+	}
+	e.events = append(e.events, ev)
+
+	return nil
+}
+
+// levels lists the signature level of each validation event, in order.
+func (e *evidence) levels() []any {
+	var out []any
+	for _, ev := range e.events {
+		if ev.EventType == eidas.EventValidationPerformed {
+			out = append(out, ev.Attributes["signature_level"])
+		}
+	}
+
+	return out
+}
+
+// Each route that validates records the level the validator found: the status
+// turn that completes a signing, the re-validation of a signature and the
+// validation of a document.
+func TestValidationEvidenceCarriesTheLevel(t *testing.T) {
+	sent := &evidence{}
+	app := api.TestApp(t)
+	qt.Assert(t, qt.IsNil(Init(app)))
+	app.SetConductor(orchestrator.New(store.NewMemory(), stubSigner{
+		prep:   prepareWithURL("job-7", "AWAITING_AUTHORIZATION", "https://idp/authorize"),
+		status: &clients.StatusResult{JobID: "job-7", State: "READY", Documents: []clients.DocRef{{DocumentID: "doc-1", DownloadURL: "/dl"}}},
+		report: []byte(passingReport),
+	}, stubDocs{}, nil))
+	// The recorder is replaced in place: the app has no broker in tests.
+	*app.Audit() = *audit.New(eidas.New(broker.NewPublisher(sent, "signflow-test"), "audit", eidas.Options{}), nil)
+
+	ta := azugo.NewTestApp(app.App)
+	ta.Start(t)
+	defer ta.Stop()
+	tc := ta.TestClient()
+
+	resp, err := tc.Post("/api/v1/signings",
+		[]byte(`{"envelopeId":"env-1","slotId":"slot-1","flow":"eparakstsMobile","sigFormat":"XAdES","documentId":"doc-1"}`),
+		tc.WithHeader("X-Test-Scopes", "signatures:create"),
+		tc.WithHeader("X-Test-Login-Method", "eparakstsMobile"))
+	qt.Assert(t, qt.IsNil(err))
+	fasthttp.ReleaseResponse(resp)
+
+	resp, err = tc.Get("/api/v1/signings/job-7/status", tc.WithHeader("X-Test-Scopes", "signatures:read"))
+	qt.Assert(t, qt.IsNil(err))
+	var done signingResponse
+	qt.Assert(t, qt.IsNil(json.Unmarshal(resp.Body(), &done)))
+	fasthttp.ReleaseResponse(resp)
+	qt.Check(t, qt.DeepEquals(sent.levels(), []any{"QESIG"}), qt.Commentf("status"))
+
+	resp, err = tc.Post("/api/v1/validations", []byte(`{"signatureId":"`+done.SignatureID+`"}`),
+		tc.WithHeader("X-Test-Scopes", "signatures:read"))
+	qt.Assert(t, qt.IsNil(err))
+	fasthttp.ReleaseResponse(resp)
+	qt.Check(t, qt.DeepEquals(sent.levels(), []any{"QESIG", "QESIG"}), qt.Commentf("re-validation"))
+
+	resp, err = tc.Post("/api/v1/document-validations", []byte(`{"documentId":"doc-1"}`),
+		tc.WithHeader("X-Test-Scopes", "signatures:read"))
+	qt.Assert(t, qt.IsNil(err))
+	fasthttp.ReleaseResponse(resp)
+	qt.Check(t, qt.DeepEquals(sent.levels(), []any{"QESIG", "QESIG", "QESIG"}), qt.Commentf("document validation"))
+}
+
+// An act cut by its time limit, or a service that did not answer within its own,
+// is an upstream timeout and not an internal failure.
+func TestATimedOutCallIsAnswered504(t *testing.T) {
+	cut := fmt.Errorf("signer: archive: %w", context.DeadlineExceeded)
+	app := appWithSigner(t, stubSigner{prep: prepareWithURL("job-9", "AWAITING_AUTHORIZATION", ""), statusErr: &cut})
+	app.Start(t)
+	defer app.Stop()
+
+	tc := app.TestClient()
+	body := `{"envelopeId":"e","slotId":"s","flow":"eparakstsMobile","sigFormat":"XAdES","documentId":"d"}`
+	created, err := tc.Post("/api/v1/signings", []byte(body), tc.WithHeader("X-Test-Scopes", "signatures:create"),
+		tc.WithHeader("X-Test-Login-Method", "eparakstsMobile"))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(created.StatusCode(), fasthttp.StatusCreated))
+	fasthttp.ReleaseResponse(created)
+
+	resp, err := tc.Get("/api/v1/signings/job-9/status", tc.WithHeader("X-Test-Scopes", "signatures:read"))
+	qt.Assert(t, qt.IsNil(err))
+	defer fasthttp.ReleaseResponse(resp)
+	raw, err := resp.BodyUncompressed()
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(resp.StatusCode(), fasthttp.StatusGatewayTimeout))
+	qt.Check(t, qt.StringContains(string(raw), `"code":"err:upstream:unavailable"`))
 }

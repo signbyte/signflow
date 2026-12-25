@@ -7,13 +7,18 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/oklog/ulid/v2"
 	"go.uber.org/zap"
+
+	pkerrors "github.com/gmb-lib/go-platform-kit/errors"
 
 	"github.com/signbyte/signflow/clients"
 	"github.com/signbyte/signflow/store"
@@ -40,11 +45,58 @@ var (
 	// The signing did not lose anything (the computed signature is independent); the
 	// signer reviews the now-latest document and signs again.
 	ErrChainAdvanced = errors.New("orchestrator: chain advanced under the co-sign merge")
+	// ErrNoRoomToSign is returned, before the provider is asked, for a document whose
+	// signed or archive-timestamped form could be more than the document service keeps:
+	// it would be signed and then refused, and the signature lost.
+	ErrNoRoomToSign = errors.New("orchestrator: the document is too large for what signing adds to it")
 	// ErrSigningInProgress is returned when another signer is already mid-signing this
 	// PDF chain. A PAdES signature is embedded incrementally (it cannot be merged like
 	// ASiC-E), so co-signers serialize: the caller retries once the current signer
 	// finishes and then signs the now-current PDF.
 	ErrSigningInProgress = errors.New("orchestrator: another signer is currently signing this document")
+	// ErrArchiveInProgress is returned for an archive timestamp of a document that
+	// is being timestamped now.
+	ErrArchiveInProgress = errors.New("orchestrator: the document is being archive-timestamped")
+)
+
+// ArchiveRefusedError is the trust service's refusal to add an archive timestamp,
+// as the signing provider answered it. The provider's problem, whose detail is the
+// trust service's own message, is in the wrapped error.
+type ArchiveRefusedError struct{ err error }
+
+func (e *ArchiveRefusedError) Error() string { return e.err.Error() }
+
+// Unwrap returns the provider's answer.
+func (e *ArchiveRefusedError) Unwrap() error { return e.err }
+
+// Codes a failed signing is answered with when the provider gives none.
+const codeSigningFailed = "err:signing:failed"
+
+// failureAskTimeout bounds asking the provider again why a job failed.
+const failureAskTimeout = 5 * time.Second
+
+// An archive timestamp whose document changed meanwhile is made again on the new
+// one, so many times in all, and only within the budget: the caller of this
+// service waits two minutes for the answer. The first attempt is always made; a
+// further one is started only while what the longest so far took is still left.
+const (
+	maxArchiveAttempts   = 3
+	defaultArchiveBudget = 110 * time.Second
+	// archiveStoreTime is the end of the budget kept for storing the result: the
+	// default ceiling of that call. The steps before it share the deadline the
+	// rest of the budget sets, so that none is under way, and nothing is stored,
+	// after the caller has given up.
+	archiveStoreTime = 15 * time.Second
+	// archiveClaimTTLSeconds outlasts the budget; it frees the document when the
+	// instance holding it is gone.
+	archiveClaimTTLSeconds = 150
+)
+
+// A status read that finds another call finishing the signing is held for it,
+// asking again at this interval, for at most maxFinishWait seconds.
+const (
+	maxFinishWait      = 10
+	finishPollInterval = time.Second
 )
 
 // signingLockTTLSeconds bounds how long a PAdES co-sign holds the chain's active-signer
@@ -64,13 +116,13 @@ const chainFreePollInterval = time.Second
 // Provider states the conductor reacts to.
 const (
 	stateReady  = "READY"
-	stateFailed = "FAILED"
+	stateFailed = store.StateFailed
 )
 
 // A conductor-side terminal state stored on the job once the container is
 // assembled and the signature recorded — distinct from the provider's own states,
 // so a replayed poll is a no-op rather than a second assembly.
-const stateCompleted = "COMPLETED"
+const stateCompleted = store.StateCompleted
 
 // Signature formats the conductor drives. XAdES is hash-only + byte-free; PAdES
 // embeds the signature in the PDF (no hash-only mode) so it transits the document
@@ -112,7 +164,8 @@ type DocumentPort interface {
 	Complete(ctx context.Context, id string, fileless []byte, obo clients.OnBehalf) (*clients.Container, error)
 	// StoreSignedDocument stores a finished, opaque signed document (a PAdES-signed
 	// PDF) against its chain — no assembly; integrity is the embedded signature.
-	StoreSignedDocument(ctx context.Context, parentID string, signed []byte, mime, filename string, obo clients.OnBehalf) (*clients.SignedDoc, error)
+	// expectedHash, when known, is the content hash of the document that was signed.
+	StoreSignedDocument(ctx context.Context, parentID string, signed []byte, mime, filename, expectedHash string, obo clients.OnBehalf) (*clients.SignedDoc, error)
 	// Content fetches a document's full bytes (the whole container must be sent for
 	// validation — there is no hash-only validation path; also the PAdES byte conduit).
 	Content(ctx context.Context, id string, obo clients.OnBehalf) ([]byte, error)
@@ -121,8 +174,9 @@ type DocumentPort interface {
 	// id or a lagging envelope ref). An empty ID means no signed head yet (sign the root).
 	CurrentHead(ctx context.Context, rootID string, obo clients.OnBehalf) (*clients.ChainHead, error)
 	// StoreArchived replaces a signed head's bytes in place with its
-	// archive-timestamped form — the same document, refreshed (CAS-guarded).
-	StoreArchived(ctx context.Context, id string, archived []byte, filename string, obo clients.OnBehalf) (*clients.ArchivedDoc, error)
+	// archive-timestamped form — the same document, refreshed, if it still has the
+	// expectedHash of the bytes that were timestamped.
+	StoreArchived(ctx context.Context, id string, archived []byte, filename, expectedHash string, obo clients.OnBehalf) (*clients.ArchivedDoc, error)
 }
 
 // EnvelopePort is the slice of the envelope-service client the conductor uses to
@@ -144,6 +198,9 @@ type Conductor struct {
 	docs     DocumentPort
 	envelope EnvelopePort
 	log      *zap.Logger
+	// archiveBudget is the whole time an archive timestamp may take, retries
+	// included; archiveStoreTime of it is kept for the store.
+	archiveBudget, archiveStoreTime time.Duration
 }
 
 // New builds a Conductor. A nil logger is replaced with a no-op.
@@ -152,7 +209,10 @@ func New(st store.Store, signer SignerPort, docs DocumentPort, log *zap.Logger) 
 		log = zap.NewNop()
 	}
 
-	return &Conductor{store: st, signer: signer, docs: docs, log: log}
+	return &Conductor{
+		store: st, signer: signer, docs: docs, log: log,
+		archiveBudget: defaultArchiveBudget, archiveStoreTime: archiveStoreTime,
+	}
 }
 
 // WithEnvelope attaches the envelope-service notifier used to report a slot's
@@ -301,7 +361,7 @@ func (c *Conductor) Begin(ctx context.Context, in BeginInput) (*BeginResult, err
 	// the document store is the correctness floor beneath this UX gate.
 	locked := false
 	if sigFormat == formatPAdES && in.EnvelopeID != "" {
-		acquired, lErr := c.store.AcquireChainLock(ctx, in.EnvelopeID, in.SlotID, in.CallerSub, signingLockTTLSeconds)
+		acquired, lErr := c.store.AcquireChainLock(ctx, in.EnvelopeID, in.SlotID, in.CallerSub, signingLockTTLSeconds, "")
 		if lErr != nil {
 			return nil, fmt.Errorf("orchestrator: acquire signing lock: %w", lErr)
 		}
@@ -343,6 +403,9 @@ func (c *Conductor) Begin(ctx context.Context, in BeginInput) (*BeginResult, err
 		pdf, err := c.docs.Content(ctx, signDocID, obo)
 		if err != nil {
 			return nil, fmt.Errorf("orchestrator: fetch document bytes: %w", err)
+		}
+		if len(pdf) > maxGrowingDocument {
+			return nil, ErrNoRoomToSign
 		}
 		const fileRef = "file0"
 		prepDoc.FileRef = fileRef
@@ -424,17 +487,34 @@ func (c *Conductor) Begin(ctx context.Context, in BeginInput) (*BeginResult, err
 // keep-latest CAS rejection (chain_advanced) before giving up.
 const maxCoSignRetries = 3
 
-// isChainAdvanced reports whether err is a keep-latest CAS rejection (the chain
-// head advanced since signing began — document-store returns 409). The signer
-// re-submits the already-computed signature onto the new latest.
+// isChainAdvanced reports whether the document service refused a write because the
+// document had changed: 409 chainAdvanced (the chain's head advanced) or headMoved
+// (the head no longer has the hash that was sent). A 409 for any other reason is
+// not one.
 func isChainAdvanced(err error) bool {
 	if err == nil {
 		return false
 	}
 
 	var he *clients.HTTPError
+	if !errors.As(err, &he) || he.StatusCode != http.StatusConflict {
+		return false
+	}
 
-	return errors.As(err, &he) && he.StatusCode == http.StatusConflict
+	code := problemCode(he)
+
+	return code == "err:document:chainAdvanced" || code == "err:document:headMoved"
+}
+
+// problemCode is the code of the problem document in a refusal; empty when the
+// body is not one.
+func problemCode(he *clients.HTTPError) string {
+	p, ok := pkerrors.ParseProblem([]byte(he.Body))
+	if !ok {
+		return ""
+	}
+
+	return p.Code
 }
 
 // SigningStatus is the conductor's reconciled view of a job. On the turn the job
@@ -453,6 +533,49 @@ type SigningStatus struct {
 	EnvelopeID          string // set on completion (for the lifecycle audit event)
 	SlotID              string // set on completion
 	Validation          *ValidationResult
+	Error               *SigningError // set only in state FAILED
+}
+
+// SigningError is why a signing failed: a code a caller branches on and, for a
+// refusal by the trust service, that service's own message.
+type SigningError struct {
+	Code            string `json:"code"`
+	ProviderMessage string `json:"providerMessage,omitempty"`
+}
+
+// signingError reads the reason out of the provider's status of a failed job.
+// Anything that is not a code is not passed on: it could be an internal error
+// text.
+func signingError(st *clients.StatusResult) *SigningError {
+	for _, d := range st.Documents {
+		if d.Error == nil {
+			continue
+		}
+		if _, ok := pkerrors.ParseCode(d.Error.Code); ok {
+			return &SigningError{Code: d.Error.Code, ProviderMessage: d.Error.Message}
+		}
+	}
+
+	return &SigningError{Code: codeSigningFailed}
+}
+
+// askSigningError asks the provider again why a job already recorded as failed
+// did so. The reason is not stored here, so it is known only while the provider
+// still holds the job; the poll never fails for want of it.
+func (c *Conductor) askSigningError(ctx context.Context, jobID string) *SigningError {
+	ctx, cancel := context.WithTimeout(ctx, failureAskTimeout)
+	defer cancel()
+
+	st, err := c.signer.Status(ctx, jobID, 0)
+	if err != nil || st.State != stateFailed {
+		if err != nil {
+			c.log.Warn("could not ask why the signing failed", zap.String("job_id", jobID), zap.Error(err))
+		}
+
+		return &SigningError{Code: codeSigningFailed}
+	}
+
+	return signingError(st)
 }
 
 // ValidationOutcome pairs a signature record with its freshly-normalized validation
@@ -465,11 +588,8 @@ type ValidationOutcome struct {
 // Reconcile polls the provider for the job's state (optionally long-polling), and
 // on first success assembles the container and records the signature. It is
 // idempotent: once the job reaches a conductor-terminal state a replayed call
-// returns the stored state without re-driving the provider.
-//
-// Concurrent reconciles on the same job are serialized per slot in front of this
-// call (a distributed lock); within a single instance the conductor-terminal
-// state guards against a second assembly.
+// returns the stored state without re-driving the provider. Of several calls at
+// once one finishes the signing and the others answer its state.
 func (c *Conductor) Reconcile(ctx context.Context, jobID string, wait int, callerSub, subjectToken string) (*SigningStatus, error) {
 	job, err := c.store.GetJob(ctx, jobID)
 	if err != nil {
@@ -478,33 +598,42 @@ func (c *Conductor) Reconcile(ctx context.Context, jobID string, wait int, calle
 	if callerSub != "" && job.CallerSub != callerSub {
 		return nil, ErrForbidden
 	}
-	if job.State == stateCompleted || job.State == stateFailed {
-		return &SigningStatus{JobID: jobID, State: job.State}, nil
+	switch job.State {
+	case stateCompleted:
+		return c.completed(ctx, job), nil
+	case stateFailed:
+		return &SigningStatus{JobID: jobID, State: job.State, Error: c.askSigningError(ctx, jobID)}, nil
 	}
 
 	st, err := c.signer.Status(ctx, jobID, wait)
 	if err != nil {
+		// The provider no longer holds the job: the signing has expired.
+		var he *clients.HTTPError
+		if errors.As(err, &he) && he.StatusCode == http.StatusNotFound {
+			c.endJob(ctx, jobID)
+		}
+
 		return nil, fmt.Errorf("orchestrator: provider status: %w", err)
 	}
-	if err := c.store.ReconcileJob(ctx, jobID, st.State); err != nil {
+	// A ready job is written only by the call that finishes it.
+	if st.State == stateReady {
+		return c.finishOnce(ctx, job, st, wait, subjectToken)
+	}
+	standing, err := c.store.ReconcileJob(ctx, jobID, st.State)
+	if err != nil {
 		return nil, fmt.Errorf("orchestrator: reconcile state: %w", err)
 	}
 
-	switch st.State {
-	case stateReady:
-		return c.finalize(ctx, job, st, subjectToken)
-	case stateFailed:
-		return &SigningStatus{JobID: jobID, State: stateFailed}, nil
+	switch {
+	case standing == stateCompleted:
+		// Completed by another call while this one waited on the provider.
+		return c.completed(ctx, job), nil
+	case st.State == stateFailed:
+		return &SigningStatus{JobID: jobID, State: stateFailed, Error: signingError(st)}, nil
+	case standing == stateFailed:
+		return &SigningStatus{JobID: jobID, State: standing, Error: c.askSigningError(ctx, jobID)}, nil
 	default:
-		// Keep-alive: the signer is still in flight (redirect approval, PIN entry, …), so
-		// re-assert the PAdES co-sign lock to refresh its TTL — a slow, human-paced signing
-		// must not lapse its hold and let a concurrent signer slip onto the same chain.
-		// Best-effort: if another slot has legitimately taken the chain over (this attempt
-		// already lapsed), the same-slot re-acquire simply fails and this job loses at
-		// finalize, exactly as before.
-		if job.SigFormat == formatPAdES && job.EnvelopeID != "" {
-			_, _ = c.store.AcquireChainLock(ctx, job.EnvelopeID, job.SlotID, job.CallerSub, signingLockTTLSeconds)
-		}
+		c.keepChain(ctx, job)
 
 		// Relay the device-push confirmation context (eID Scan): the provider
 		// publishes the verification code, the device prompt, and the deadline
@@ -518,6 +647,98 @@ func (c *Conductor) Reconcile(ctx context.Context, jobID string, wait int, calle
 			SigningDeadline:     st.SigningDeadline,
 		}, nil
 	}
+}
+
+// completed answers for a signing that another call has finished, with the
+// signature it recorded. The validation is not repeated here: the caller asks for
+// it by the signature's id.
+func (c *Conductor) completed(ctx context.Context, job *store.Job) *SigningStatus {
+	// The record may have been written after the job was read.
+	if job.SignatureID == "" {
+		if fresh, err := c.store.GetJob(ctx, job.JobID); err != nil {
+			c.log.Warn("could not read the recorded signature of a completed signing", zap.String("job_id", job.JobID), zap.Error(err))
+		} else {
+			job = fresh
+		}
+	}
+
+	return &SigningStatus{
+		JobID:       job.JobID,
+		State:       stateCompleted,
+		ContainerID: job.SignedDocumentRef,
+		SignatureID: job.SignatureID,
+		EnvelopeID:  job.EnvelopeID,
+		SlotID:      job.SlotID,
+	}
+}
+
+// finishOnce finalizes a ready job unless another call is doing it or the
+// signing has ended. A call that finds another at work holds the long poll until
+// that one is done, then answers what was recorded, without finishing anything;
+// one that gave up meanwhile is taken over. A claimed finishing is carried
+// through although the request is cancelled, by a stop of the service or by its
+// caller: the provider has made the signature, and it is stored.
+func (c *Conductor) finishOnce(ctx context.Context, job *store.Job, st *clients.StatusResult, wait int, subjectToken string) (*SigningStatus, error) {
+	claimID := ulid.Make().String()
+	until := time.Now().Add(time.Duration(min(wait, maxFinishWait)) * time.Second)
+
+	for {
+		// Not cut midway: a claim the store took and this call did not hear of
+		// would hold the signing up until it ran out.
+		claimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+		claim, err := c.store.ClaimFinishing(claimCtx, job.JobID, claimID, signingLockTTLSeconds)
+		cancel()
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("orchestrator: claim the finishing: %w", err)
+		case claim.Claimed:
+			return c.finishClaimed(ctx, job, st, claimID, subjectToken)
+		case claim.State == stateCompleted:
+			return c.completed(ctx, job), nil
+		case claim.Ended:
+			// Cancelled, expired or given up: it is not finished any more.
+			return &SigningStatus{JobID: job.JobID, State: stateFailed, Error: &SigningError{Code: codeSigningFailed}}, nil
+		case !time.Now().Before(until):
+			return &SigningStatus{JobID: job.JobID, State: st.State}, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(finishPollInterval):
+		}
+	}
+}
+
+// finishClaimed finalizes a job whose finishing this call has claimed. It returns
+// only when the work is done, so what ctx carries stays good for it.
+func (c *Conductor) finishClaimed(ctx context.Context, job *store.Job, st *clients.StatusResult, claimID, subjectToken string) (*SigningStatus, error) {
+	// A no-op once the record is written, which drops the claim. Its own time:
+	// the work's may be what ran out.
+	defer func() {
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+		defer cancel()
+
+		if err := c.store.ReleaseFinishing(release, job.JobID, claimID); err != nil {
+			c.log.Warn("could not release the finishing claim", zap.String("job_id", job.JobID), zap.Error(err))
+		}
+	}()
+
+	work, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishBudget)
+	defer cancel()
+
+	if _, err := c.store.ReconcileJob(work, job.JobID, st.State); err != nil {
+		return nil, fmt.Errorf("orchestrator: reconcile state: %w", err)
+	}
+
+	res, err := c.finalize(work, job, st, subjectToken)
+	// A PDF's signature on a document that has changed can never be stored. A
+	// container's can still be merged, by a later read.
+	if job.SigFormat == formatPAdES && errors.Is(err, ErrChainAdvanced) {
+		c.endJob(work, job.JobID)
+	}
+
+	return res, err
 }
 
 // finalize assembles the container for a ready job and records the signature.
@@ -548,7 +769,9 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 			return nil, fmt.Errorf("orchestrator: fetch document metadata: %w", err)
 		}
 
-		out, err := c.docs.StoreSignedDocument(ctx, docID, signed, "application/pdf", meta.Filename, obo)
+		// The signature was made on the file the provider was given; a head that has
+		// another hash by now is not replaced.
+		out, err := c.docs.StoreSignedDocument(ctx, docID, signed, "application/pdf", meta.Filename, readyDocHash(st), obo)
 		if err != nil {
 			// A concurrent sign advanced the chain head first. A PDF signature is
 			// embedded and cannot be merged, so surface it so the signer re-signs the
@@ -593,7 +816,9 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 	}
 
 	// Record the applied signature (initially unvalidated); the at-signing
-	// validation answer is linked back by the validation step below.
+	// validation answer is linked back by the validation step below. The record
+	// completes the job, drops the claim and frees the PAdES co-sign lock in one
+	// transaction, so no crash lies between them.
 	sigID, err := c.store.InsertSignature(ctx, store.SignatureInput{
 		JobID:             job.JobID,
 		EnvelopeID:        job.EnvelopeID,
@@ -605,6 +830,14 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 		LoginMethod:       job.LoginMethod,
 		LoA:               job.LoA,
 	})
+	if errors.Is(err, store.ErrDuplicate) {
+		// The job has its record already; it only lacked the state.
+		if _, err := c.store.ReconcileJob(ctx, job.JobID, stateCompleted); err != nil {
+			return nil, fmt.Errorf("orchestrator: mark completed: %w", err)
+		}
+
+		return c.completed(ctx, job), nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("orchestrator: record signature: %w", err)
 	}
@@ -616,19 +849,6 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 		SignatureID: sigID,
 		EnvelopeID:  job.EnvelopeID,
 		SlotID:      job.SlotID,
-	}
-
-	// Mark the job conductor-terminal BEFORE validating, so a crash during the
-	// best-effort validation can't make a replayed poll re-finalize (which would
-	// record a second signature). The signature is already persisted either way.
-	if err := c.store.ReconcileJob(ctx, job.JobID, stateCompleted); err != nil {
-		return nil, fmt.Errorf("orchestrator: mark completed: %w", err)
-	}
-
-	// The sign is durably terminal — free the PAdES co-sign lock so the next signer can
-	// proceed at once rather than waiting out the TTL. No-op for XAdES / non-envelope.
-	if job.SigFormat == formatPAdES && job.EnvelopeID != "" {
-		_ = c.store.ReleaseChainLock(ctx, job.EnvelopeID, job.SlotID)
 	}
 
 	// Notify the envelope service that the slot's signing finalized, so it can
@@ -724,33 +944,114 @@ func (c *Conductor) Validate(ctx context.Context, signatureID, callerSub, subjec
 // (B-LT → B-LTA): fetch the signed head's bytes on the user's behalf (the chain
 // ACL authorizes the read), have the provider embed an ARCHIVE_TIMESTAMP in each
 // signature, and store the archived form back IN PLACE as the same document. No
-// job or signature record is involved — this refreshes an existing artifact; a
-// concurrent co-sign wins the CAS swap and the caller retries on the new head.
+// job or signature record is involved — this refreshes an existing artifact. One
+// timestamp of a document is made at a time: a second request meanwhile is
+// ErrArchiveInProgress, as it would add a second timestamp. It
+// may run while others are still signing: the document service stores the result
+// only over the bytes that were timestamped, and when those are gone the whole act
+// is made again on the new ones, then given up as ErrChainAdvanced. Whether the
+// caller may read the document is asked before anything is said about a timestamp
+// of it under way.
 func (c *Conductor) ArchiveDocument(ctx context.Context, documentID, authCert string, obo clients.OnBehalf) (*clients.ArchivedDoc, error) {
-	meta, err := c.docs.Metadata(ctx, documentID, obo)
-	if err != nil {
+	start := time.Now()
+
+	work, cancel := context.WithDeadline(ctx, start.Add(c.archiveBudget-c.archiveStoreTime))
+	defer cancel()
+
+	if _, err := c.docs.Metadata(work, documentID, obo); err != nil {
 		return nil, fmt.Errorf("orchestrator: fetch document metadata: %w", err)
 	}
+
+	release, ok, err := c.claim(ctx, archivingKey+documentID, archiveClaimTTLSeconds)
+	if err != nil {
+		return nil, fmt.Errorf("orchestrator: claim the archive timestamp: %w", err)
+	}
+	if !ok {
+		return nil, ErrArchiveInProgress
+	}
+	defer release()
+
+	var longest time.Duration
+	for attempt := 1; ; attempt++ {
+		began := time.Now()
+		out, moved, err := c.archiveOnce(ctx, work, documentID, authCert, obo)
+		if !moved {
+			return out, err
+		}
+
+		longest = max(longest, time.Since(began))
+		if attempt >= maxArchiveAttempts || time.Since(start)+longest > c.archiveBudget {
+			return nil, ErrChainAdvanced
+		}
+	}
+}
+
+// archiveOnce is one attempt of ArchiveDocument. moved reports that the document
+// changed under it, so nothing was stored. The steps that only read or compute
+// run under work; the store runs under ctx, as one cut off midway could still
+// have stored the result.
+func (c *Conductor) archiveOnce(ctx, work context.Context, documentID, authCert string, obo clients.OnBehalf) (out *clients.ArchivedDoc, moved bool, err error) {
+	meta, err := c.docs.Metadata(work, documentID, obo)
+	if err != nil {
+		return nil, false, fmt.Errorf("orchestrator: fetch document metadata: %w", err)
+	}
 	if meta.Kind == "source" {
-		return nil, ErrNotArchivable
+		return nil, false, ErrNotArchivable
 	}
 
-	content, err := c.docs.Content(ctx, documentID, obo)
+	content, err := c.docs.Content(work, documentID, obo)
 	if err != nil {
-		return nil, fmt.Errorf("orchestrator: fetch document content: %w", err)
+		return nil, false, fmt.Errorf("orchestrator: fetch document content: %w", err)
+	}
+	if len(content) > maxGrowingDocument {
+		return nil, false, ErrNoRoomToSign
+	}
+	// The hash and the bytes are two reads: bytes the hash does not name are not
+	// sent to the provider, as they could not be stored.
+	if meta.ContentHash != "" && contentHash(content) != meta.ContentHash {
+		return nil, true, nil
 	}
 
-	archived, err := c.signer.Archive(ctx, content, providerFilename(meta), authCert)
+	archived, err := c.signer.Archive(work, content, providerFilename(meta), authCert)
 	if err != nil {
-		return nil, fmt.Errorf("orchestrator: archive document: %w", err)
+		err = fmt.Errorf("orchestrator: archive document: %w", err)
+		if isArchiveRefusal(err) {
+			err = &ArchiveRefusedError{err: err}
+		}
+
+		return nil, false, err
 	}
 
-	out, err := c.docs.StoreArchived(ctx, documentID, archived, meta.Filename, obo)
+	out, err = c.docs.StoreArchived(ctx, documentID, archived, meta.Filename, meta.ContentHash, obo)
+	if isChainAdvanced(err) {
+		return nil, true, nil
+	}
 	if err != nil {
-		return nil, fmt.Errorf("orchestrator: store archived document: %w", err)
+		return nil, false, fmt.Errorf("orchestrator: store archived document: %w", err)
 	}
 
-	return out, nil
+	return out, false, nil
+}
+
+// isArchiveRefusal tells the trust service's refusal from the provider's other
+// answers: a 422, except the one for a file its upload checks turn away, whose
+// detail is the provider's own and not the trust service's.
+func isArchiveRefusal(err error) bool {
+	var he *clients.HTTPError
+	if !errors.As(err, &he) || he.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+
+	code := problemCode(he)
+
+	return code != "" && code != "err:signing:uploadRejected"
+}
+
+// contentHash is the hash the document service names a document's bytes by.
+func contentHash(data []byte) string {
+	sum := sha256.Sum256(data)
+
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 // ValidateDocument validates a signed document ON DEMAND — an uploaded
@@ -781,6 +1082,11 @@ func (c *Conductor) ValidateDocument(ctx context.Context, documentID string, obo
 	return normalizeReport(report)
 }
 
+// maxGrowingDocument is the most a document may be when the act puts more bytes into
+// it. The document service refuses a returned file over its per-file limit, 25 MiB by
+// default, and 1 MiB is ample room for a signature or an archive timestamp.
+const maxGrowingDocument = 24 << 20
+
 // providerFilename gives the provider the file extension it uses to pick its
 // processing path: a signed PDF stays a PDF, everything else is an ASiC-E
 // container (mirrors validationFilename, keyed on the document rather than a
@@ -793,11 +1099,12 @@ func providerFilename(m *clients.Meta) string {
 	return "container.asice"
 }
 
-// Abandon releases a signing attempt's hold on its chain WITHOUT declining the slot:
+// Abandon ends a signing attempt and releases its hold on the chain WITHOUT declining the slot:
 // the signer cancelled at the provider or picked the wrong method and wants to retry,
 // so the slot stays open for a fresh Begin while the PAdES co-sign lock frees at once —
-// another party isn't left waiting on an attempt that is no longer live. Owner-checked;
-// the release is no-op-safe (nothing held → nothing freed; XAdES has no lock).
+// another party isn't left waiting on an attempt that is no longer live. An abandoned
+// job is not finished, even when the provider reports it ready later. Owner-checked;
+// safe to repeat.
 func (c *Conductor) Abandon(ctx context.Context, jobID, callerSub string) error {
 	job, err := c.store.GetJob(ctx, jobID)
 	if err != nil {
@@ -806,8 +1113,8 @@ func (c *Conductor) Abandon(ctx context.Context, jobID, callerSub string) error 
 	if callerSub != "" && job.CallerSub != callerSub {
 		return ErrForbidden
 	}
-	if job.SigFormat == formatPAdES && job.EnvelopeID != "" {
-		_ = c.store.ReleaseChainLock(ctx, job.EnvelopeID, job.SlotID)
+	if err := c.store.EndJob(ctx, jobID); err != nil {
+		return fmt.Errorf("orchestrator: end the signing: %w", err)
 	}
 
 	return nil
@@ -914,24 +1221,29 @@ func (c *Conductor) SubmitClientSignature(ctx context.Context, jobID string, sig
 	if err != nil {
 		return nil, fmt.Errorf("orchestrator: submit client signature: %w", err)
 	}
-	if err := c.store.ReconcileJob(ctx, jobID, st.State); err != nil {
+	standing, err := c.store.ReconcileJob(ctx, jobID, st.State)
+	if err != nil {
 		return nil, fmt.Errorf("orchestrator: reconcile state: %w", err)
 	}
 
-	return &SigningStatus{JobID: jobID, State: st.State}, nil
+	return &SigningStatus{JobID: jobID, State: standing}, nil
 }
 
-// readyDocID returns the id of the first ready document (the one carrying a
-// download URL), falling back to the first document when none is marked.
-func readyDocID(st *clients.StatusResult) string {
+// readyDoc returns the first ready document (the one carrying a download URL),
+// falling back to the first document when none is marked.
+func readyDoc(st *clients.StatusResult) clients.DocRef {
 	for _, d := range st.Documents {
 		if d.DownloadURL != "" {
-			return d.DocumentID
+			return d
 		}
 	}
 	if len(st.Documents) > 0 {
-		return st.Documents[0].DocumentID
+		return st.Documents[0]
 	}
 
-	return ""
+	return clients.DocRef{}
 }
+
+func readyDocID(st *clients.StatusResult) string { return readyDoc(st).DocumentID }
+
+func readyDocHash(st *clients.StatusResult) string { return readyDoc(st).DocumentHash }
