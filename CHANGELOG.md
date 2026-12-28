@@ -3,6 +3,39 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.6.0
+
+**Deploy in this order: the database release of the same change, the envelope service, this service, the web
+application.** On an older envelope service nothing is stored: every finished signature waits.
+
+### Changed
+
+- **A signature for a signing that is no longer open is not stored.** Right before it stores a signed PDF or container,
+  the service claims the slot at the envelope service (`POST /api/v1/envelopes/{id}/slots/{slot}/finishing`, scope
+  `envelopes:transition`, which it already holds). Cancelled, declined, run out of time or already signed: nothing is
+  stored and the status answer is `FAILED` with `err:signing:envelopeCancelled`, `err:signing:envelopeDeclined`,
+  `err:signing:envelopeExpired` or `err:signing:slotSigned`, on every later read too.
+- **The evidence says so:** `signing.applied` with the outcome **failure**, the reason and the signing's job id
+  (go-eidas-audit v2.1.0). A reader of the trail that takes every `signing.applied` for a signature on a document has to
+  read the outcome. It is recorded at best effort: not when the answer to the job's end is lost, or the process dies
+  right after it.
+- **A count of successful signatures includes the discarded ones.** eparaksts-signer has recorded `signing.applied`
+  with the outcome success for the same job before this service decides; join its `resource_id` with the `state_ref`
+  of the failure to take them out.
+- **A store that may have happened keeps the slot claimed.** The claim is given back only when the document service
+  refuses the signature, not after a lost answer or a `5xx`. The price: while the storing keeps failing, each status
+  read renews the claim and a cancel is refused. Still open: a signature that was stored without its answer arriving,
+  no status read for five minutes and then a cancel; the next read answers that the signature was not added.
+- **go-platform-kit v1.20.0.** The start waits up to 30 seconds for a file named by a `<NAME>_FILE` variable to exist
+  and hold something; `SECRET_FILE_WAIT` changes the wait and `0` turns it off. A file that never comes still stops
+  the start where it did, half a minute later.
+  The image’s `health` command never waits.
+- **With it, what go-platform-kit v1.19.0 brought:** the request log carries a request’s path without its query, and
+  a referrer without its query and fragment; a request the server refuses before routing it is no longer written with
+  its raw bytes. **Logs already written may still hold them:** look for `error when reading request headers` and
+  `contents:`, remove those lines or restrict who reads them, and treat tokens and cookies found there as exposed.
+  A dashboard or search that reads a query from the request log finds nothing.
+
 ## v0.5.1
 
 ### Changed

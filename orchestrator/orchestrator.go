@@ -72,6 +72,33 @@ func (e *ArchiveRefusedError) Unwrap() error { return e.err }
 // Codes a failed signing is answered with when the provider gives none.
 const codeSigningFailed = "err:signing:failed"
 
+// Why a signature the provider made was not stored: the signing was no longer
+// open by the time it arrived.
+const (
+	codeEnvelopeCancelled = "err:signing:envelopeCancelled"
+	codeEnvelopeDeclined  = "err:signing:envelopeDeclined"
+	codeEnvelopeExpired   = "err:signing:envelopeExpired"
+	codeSlotSigned        = "err:signing:slotSigned"
+)
+
+// refusals are the envelope service's reasons for refusing a claim that end the
+// signing, each with the code the signing then fails with.
+var refusals = map[string]string{
+	"cancelled":   codeEnvelopeCancelled,
+	"not_open":    codeEnvelopeCancelled,
+	"declined":    codeEnvelopeDeclined,
+	"expired":     codeEnvelopeExpired,
+	"slot_signed": codeSlotSigned,
+}
+
+// reasonBusy refuses a claim while another signing is finishing the slot.
+const reasonBusy = "busy"
+
+// finishingClaimTTLSeconds is how long the envelope service holds a slot's claim.
+// It outlasts the time a finishing has (finishBudget), and frees the slot when the
+// instance holding it is gone.
+const finishingClaimTTLSeconds = 300
+
 // failureAskTimeout bounds asking the provider again why a job failed.
 const failureAskTimeout = 5 * time.Second
 
@@ -189,6 +216,11 @@ type EnvelopePort interface {
 	// can resolve the document to sign — the latest container in the co-sign chain,
 	// else the attached document.
 	GetEnvelope(ctx context.Context, envelopeID string, obo clients.OnBehalf) (*clients.EnvelopeView, error)
+	// ClaimFinishing asks, right before a signature is stored, whether the signing
+	// is still open, and keeps it from being closed meanwhile.
+	ClaimFinishing(ctx context.Context, envelopeID, slotID, jobID string, ttlSeconds int) (*clients.Finishing, error)
+	// ReleaseFinishing gives the claim back when the signature was not stored.
+	ReleaseFinishing(ctx context.Context, envelopeID, slotID, jobID string) error
 }
 
 // Conductor drives the signing choreography over the store + collaborators.
@@ -534,6 +566,18 @@ type SigningStatus struct {
 	SlotID              string // set on completion
 	Validation          *ValidationResult
 	Error               *SigningError // set only in state FAILED
+	// Discarded is set on the one turn that ended the signing with a signature the
+	// provider made and that was not stored, for the evidence of it.
+	Discarded *DiscardedSignature
+}
+
+// DiscardedSignature is a signature that was made and not stored: whose slot it
+// was for and why it was refused.
+type DiscardedSignature struct {
+	EnvelopeID string
+	SlotID     string
+	Format     string
+	Reason     string
 }
 
 // SigningError is why a signing failed: a code a caller branches on and, for a
@@ -602,7 +646,7 @@ func (c *Conductor) Reconcile(ctx context.Context, jobID string, wait int, calle
 	case stateCompleted:
 		return c.completed(ctx, job), nil
 	case stateFailed:
-		return &SigningStatus{JobID: jobID, State: job.State, Error: c.askSigningError(ctx, jobID)}, nil
+		return c.failed(ctx, job), nil
 	}
 
 	st, err := c.signer.Status(ctx, jobID, wait)
@@ -631,7 +675,8 @@ func (c *Conductor) Reconcile(ctx context.Context, jobID string, wait int, calle
 	case st.State == stateFailed:
 		return &SigningStatus{JobID: jobID, State: stateFailed, Error: signingError(st)}, nil
 	case standing == stateFailed:
-		return &SigningStatus{JobID: jobID, State: standing, Error: c.askSigningError(ctx, jobID)}, nil
+		// Failed by another call while this one waited on the provider.
+		return c.failed(ctx, c.reread(ctx, job)), nil
 	default:
 		c.keepChain(ctx, job)
 
@@ -647,6 +692,31 @@ func (c *Conductor) Reconcile(ctx context.Context, jobID string, wait int, calle
 			SigningDeadline:     st.SigningDeadline,
 		}, nil
 	}
+}
+
+// failed answers for a signing recorded as failed: with the reason it was ended
+// for when it has one, else with the provider's.
+func (c *Conductor) failed(ctx context.Context, job *store.Job) *SigningStatus {
+	status := &SigningStatus{JobID: job.JobID, State: stateFailed}
+	if job.EndReason != "" {
+		status.Error = &SigningError{Code: job.EndReason}
+	} else {
+		status.Error = c.askSigningError(ctx, job.JobID)
+	}
+
+	return status
+}
+
+// reread is the job as it is stored now, or as it was read when that fails.
+func (c *Conductor) reread(ctx context.Context, job *store.Job) *store.Job {
+	fresh, err := c.store.GetJob(ctx, job.JobID)
+	if err != nil {
+		c.log.Warn("could not read the signing again", zap.String("job_id", job.JobID), zap.Error(err))
+
+		return job
+	}
+
+	return fresh
 }
 
 // completed answers for a signing that another call has finished, with the
@@ -697,7 +767,12 @@ func (c *Conductor) finishOnce(ctx context.Context, job *store.Job, st *clients.
 			return c.completed(ctx, job), nil
 		case claim.Ended:
 			// Cancelled, expired or given up: it is not finished any more.
-			return &SigningStatus{JobID: job.JobID, State: stateFailed, Error: &SigningError{Code: codeSigningFailed}}, nil
+			status := &SigningStatus{JobID: job.JobID, State: stateFailed, Error: &SigningError{Code: codeSigningFailed}}
+			if reason := c.reread(ctx, job).EndReason; reason != "" {
+				status.Error.Code = reason
+			}
+
+			return status, nil
 		case !time.Now().Before(until):
 			return &SigningStatus{JobID: job.JobID, State: st.State}, nil
 		}
@@ -769,10 +844,19 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 			return nil, fmt.Errorf("orchestrator: fetch document metadata: %w", err)
 		}
 
+		release, err := c.claimSlot(ctx, job)
+		if err != nil {
+			return c.notStored(ctx, job, st, err)
+		}
+
 		// The signature was made on the file the provider was given; a head that has
 		// another hash by now is not replaced.
 		out, err := c.docs.StoreSignedDocument(ctx, docID, signed, "application/pdf", meta.Filename, readyDocHash(st), obo)
 		if err != nil {
+			if refusedByStore(err) {
+				release()
+			}
+
 			// A concurrent sign advanced the chain head first. A PDF signature is
 			// embedded and cannot be merged, so surface it so the signer re-signs the
 			// now-current PDF (unlike the XAdES merge, there is no re-submit).
@@ -789,6 +873,11 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 			return nil, fmt.Errorf("orchestrator: download container: %w", err)
 		}
 
+		release, err := c.claimSlot(ctx, job)
+		if err != nil {
+			return c.notStored(ctx, job, st, err)
+		}
+
 		// The co-signer's merge write goes through the standing chain ACL. keep-latest
 		// replaces the one container per chain under an optimistic CAS: if a concurrent
 		// co-sign advanced the chain head first, the merge is rejected (chain_advanced);
@@ -802,6 +891,10 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 			}
 		}
 		if err != nil {
+			if refusedByStore(err) {
+				release()
+			}
+
 			// Exhausting the retries on a CAS rejection is a distinct, recoverable
 			// outcome: the chain kept advancing under us. Surface it as such so the
 			// caller can tell the signer to review the now-latest and sign again, rather
@@ -876,6 +969,95 @@ func (c *Conductor) finalize(ctx context.Context, job *store.Job, st *clients.St
 		zap.String("container_id", signedRef))
 
 	return status, nil
+}
+
+// errSlotBusy is a claim refused because another signing is finishing the slot.
+var errSlotBusy = errors.New("orchestrator: another signing is finishing the slot")
+
+// refusedError is a claim refused because the signing is no longer open.
+type refusedError struct{ code string }
+
+func (e *refusedError) Error() string { return "orchestrator: the signing is not open: " + e.code }
+
+// claimSlot asks the envelope service, right before a signature is stored,
+// whether the signing is still open, and keeps it from being closed meanwhile.
+// release gives the claim back and is for a signature that did not get stored:
+// the report of a stored one ends the claim. Without an answer it is an error and
+// nothing may be stored. There is nobody to ask when no envelope service is wired.
+func (c *Conductor) claimSlot(ctx context.Context, job *store.Job) (release func(), err error) {
+	if c.envelope == nil {
+		return func() {}, nil
+	}
+
+	res, err := c.envelope.ClaimFinishing(ctx, job.EnvelopeID, job.SlotID, job.JobID, finishingClaimTTLSeconds)
+	if err != nil {
+		// An envelope that is gone, by the service's own answer: a 404 without its
+		// code is a service that has no such route, and says nothing of the envelope.
+		var he *clients.HTTPError
+		if errors.As(err, &he) && he.StatusCode == http.StatusNotFound && problemCode(he) == "err:envelope:notFound" {
+			return nil, &refusedError{code: codeEnvelopeCancelled}
+		}
+
+		return nil, fmt.Errorf("orchestrator: claim the slot: %w", err)
+	}
+
+	if !res.Granted {
+		if res.Reason == reasonBusy {
+			return nil, errSlotBusy
+		}
+		if code, ok := refusals[res.Reason]; ok {
+			return nil, &refusedError{code: code}
+		}
+
+		return nil, fmt.Errorf("orchestrator: claim the slot: refused for an unknown reason %q", res.Reason)
+	}
+
+	return func() {
+		// Its own time: the work's may be what ran out.
+		done, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+		defer cancel()
+
+		if err := c.envelope.ReleaseFinishing(done, job.EnvelopeID, job.SlotID, job.JobID); err != nil {
+			c.log.Warn("could not give the slot's claim back; it ends by itself", zap.String("job_id", job.JobID), zap.Error(err))
+		}
+	}, nil
+}
+
+// notStored answers for a finishing whose claim was not granted. A signing that
+// is no longer open is ended with the reason, and the signature is discarded;
+// while another signing holds the slot the job waits for a later read.
+func (c *Conductor) notStored(ctx context.Context, job *store.Job, st *clients.StatusResult, cause error) (*SigningStatus, error) {
+	if errors.Is(cause, errSlotBusy) {
+		return &SigningStatus{JobID: job.JobID, State: st.State}, nil
+	}
+
+	var refused *refusedError
+	if !errors.As(cause, &refused) {
+		return nil, cause
+	}
+
+	// Recorded first: until it is, a later read asks again.
+	if err := c.store.EndJob(ctx, job.JobID, refused.code); err != nil {
+		return nil, fmt.Errorf("orchestrator: end the signing: %w", err)
+	}
+
+	c.log.Info("signature not stored: the signing is no longer open",
+		zap.String("job_id", job.JobID),
+		zap.String("envelope_id", job.EnvelopeID),
+		zap.String("slot_id", job.SlotID),
+		zap.String("reason", refused.code))
+
+	return &SigningStatus{
+		JobID: job.JobID,
+		State: stateFailed,
+		Error: &SigningError{Code: refused.code},
+		Discarded: &DiscardedSignature{
+			EnvelopeID: job.EnvelopeID,
+			SlotID:     job.SlotID,
+			Format:     job.SigFormat,
+			Reason:     refused.code,
+		},
+	}, nil
 }
 
 // notifySlotSignedAttempts bounds the slot-completion notification retries. The
@@ -1113,7 +1295,7 @@ func (c *Conductor) Abandon(ctx context.Context, jobID, callerSub string) error 
 	if callerSub != "" && job.CallerSub != callerSub {
 		return ErrForbidden
 	}
-	if err := c.store.EndJob(ctx, jobID); err != nil {
+	if err := c.store.EndJob(ctx, jobID, ""); err != nil {
 		return fmt.Errorf("orchestrator: end the signing: %w", err)
 	}
 
@@ -1247,3 +1429,11 @@ func readyDoc(st *clients.StatusResult) clients.DocRef {
 func readyDocID(st *clients.StatusResult) string { return readyDoc(st).DocumentID }
 
 func readyDocHash(st *clients.StatusResult) string { return readyDoc(st).DocumentHash }
+
+// refusedByStore reports that the document service itself refused the signature, so
+// nothing was stored. A lost answer or a failure of the service does not say that.
+func refusedByStore(err error) bool {
+	var he *clients.HTTPError
+
+	return errors.As(err, &he) && he.StatusCode < http.StatusInternalServerError
+}

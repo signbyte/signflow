@@ -59,6 +59,9 @@ type Job struct {
 	// empty while it has none.
 	SignatureID       string `json:"signature_id,omitempty"`
 	SignedDocumentRef string `json:"signed_document_ref,omitempty"`
+	// EndReason is why the signing was ended when the provider knows nothing of it:
+	// a problem code, empty for every other job.
+	EndReason string `json:"end_reason,omitempty"`
 }
 
 // SaveJobInput is the slot↔job mapping persisted before the redirect. State
@@ -154,7 +157,9 @@ type Store interface {
 	ReconcileJob(ctx context.Context, jobID, state string) (standing string, err error)
 	// EndJob marks a signing as over without a final state of the provider's —
 	// cancelled, expired, given up — and frees the chain it holds (signing.end_job).
-	EndJob(ctx context.Context, jobID string) error
+	// With a reason the job has failed for it: its state is FAILED and the first
+	// reason given is kept. A completed job is never turned into a failed one.
+	EndJob(ctx context.Context, jobID, reason string) error
 	// ClaimFinishing claims the finishing of a signing for one call
 	// (signing.claim_finishing): refused for a job that has ended and while another
 	// claim runs. The claim ends by itself after ttlSeconds. The job's hold on its

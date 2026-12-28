@@ -37,7 +37,7 @@ flowchart LR
     ENVDRV -- "begin on behalf of a slot (DPoP)" --> SF
     SF -- "prepare · status · submit · download · validate" --> SIGNER
     SF -- "metadata · data-objects · complete · store-signed · content" --> DOC
-    SF -- "get envelope · mark slot signed" --> ENVDRV
+    SF -- "get envelope · claim the slot · mark slot signed" --> ENVDRV
     SF -- "procedures only (EXECUTE-only role)" --> PG
     SF -. "lifecycle + validation evidence (broker)" .-> AUD
 ```
@@ -91,7 +91,7 @@ flowchart TB
     subgraph Clients["clients/ — outbound DPoP (framework-free)"]
         CSIG["signer<br/>prepare · status · submit · download · validate"]
         CDOC["document<br/>metadata · data-objects · complete · store-signed · content"]
-        CENV["envelope<br/>get envelope · mark slot signed"]
+        CENV["envelope<br/>get envelope · claim the slot · mark slot signed"]
     end
 
     subgraph State["state + evidence"]
@@ -141,6 +141,7 @@ sequenceDiagram
     SF->>SG: status(jobId, wait)
     SG-->>SF: READY (+ download ref)
     SF->>SG: download(jobId) — fileless ASiC-E
+    Note over SF: claim the slot at the envelope service; refused = nothing is stored
     SF->>DOC: complete(container) — bytes injected here
     DOC-->>SF: containerId
     SF->>PG: signing.insert_signature (record; completes the job)
@@ -195,7 +196,7 @@ signflow's durable state lives in PostgreSQL across a `signing` schema (signing 
 | `signing.insert_signature` | Record an applied signature (the signature record), one per job, and complete the job |
 | `signing.get_signature` | Read one signature record |
 | `signing.record_validation` | Link a normalized validation result onto a signature record (idempotent) |
-| `signing.end_job` | End a signing that was cancelled, expired or given up: it is not finished, and its chain is free |
+| `signing.end_job` | End a signing that was cancelled, expired or given up: it is not finished, and its chain is free. With a reason the job has failed for it, and every later read answers that reason |
 | `signing.claim_finishing` / `release_finishing` | One call at a time finishes a signing, across instances; the claim ends by itself, and the chain stays held past it |
 | `signing.acquire_chain_lock` / `release_chain_lock` / `chain_lock_status` | The PAdES co-sign concurrency gate (single active signer per chain, TTL backstop) |
 | `validation.store_report` | Persist the normalized validation answer, return its id |
@@ -219,6 +220,7 @@ The timestamp takes a while, and the document can change meanwhile: a co-signatu
 
 - **An archive timestamp** the trust service refuses answers `422` with the signing provider's code (`err:signing:providerRefused` or one from its message list) and the trust service's message as `detail`. Whoever renders the public answer has to mark that `detail` public itself: the mark does not travel between services.
 - **A signing** fails in the background: the status answer carries `error.code` and, for a refusal, `error.providerMessage`, on every later poll too, for as long as the signing provider holds the job. After that, or when it cannot be asked, the code is `err:signing:failed`. Nothing of this is stored.
+- **A signing that was closed while the signer confirmed.** Right before a signed PDF or container is stored, signflow claims the slot at the envelope service (`POST /api/v1/envelopes/{id}/slots/{slot}/finishing`), which keeps the envelope from being cancelled, declined or expired until the signature is reported. Refused, **nothing is stored** and the job fails for good with `err:signing:envelopeCancelled`, `err:signing:envelopeDeclined`, `err:signing:envelopeExpired` or `err:signing:slotSigned`; the reason is stored with the job, and the evidence records `signing.applied` with the outcome failure (at best effort: it is not recorded when the answer to the job's end is lost, or the process dies right after it). While another signing is finishing the slot the status stays as the provider's and a later read asks again. An envelope service that does not answer (or has no such route) is an error: nothing is stored, and a later read retries for as long as the signing provider keeps the result. The claim is given back only when the document service refuses the signature. After a lost answer or a failure of that service (`5xx`) the document may hold it, so the claim stays: while the storing keeps failing, each status read renews it and a cancel is refused. One case stays open: the signature was stored, nobody was told, no status read comes for five minutes and the owner cancels; the next read then answers that the signature was not added. eparaksts-signer has recorded `signing.applied` with the outcome success for the same job before any of this, so a count of successes includes discarded signatures; join on its `resource_id`, which is the `state_ref` of the failure.
 
 ---
 
@@ -240,6 +242,7 @@ Standard platform env (`SERVER_URLS`, `SERVICE_NAME`, `ENVIRONMENT`, `LOG_*`, `M
 | `SERVICE_CLIENT_SECRET` | — | Outbound service-client secret. Secret: supports the `SERVICE_CLIENT_SECRET_FILE` convention (an explicit env value still overrides it) |
 | `OUTBOUND_ISSUER_URL` | — (⇒ `AUTH_ISSUER_URL`) | In-network token-mint address; the token `iss` stays `AUTH_ISSUER_URL` |
 | `SIGNING_STORE_DSN_FILE` | — | Path of a file holding the `SIGNING_STORE_DSN` value (written by a secrets agent); read when `SIGNING_STORE_DSN` is not set, surrounding whitespace trimmed. |
+| `SECRET_FILE_WAIT` | `30s` | How long the start waits for a file named by a `<NAME>_FILE` variable to exist and hold something; `0` turns the wait off. |
 | `SIGNING_STORE_DSN` | — (⇒ in-memory) | PostgreSQL DSN; connects as the `EXECUTE`-only `signing_public` role. Empty → in-memory store (dev/test; jobs do not survive restart). Pool size comes from the DSN itself — `pool_max_conns` (pgx reads it and strips it before Postgres sees it; its default is the host's CPU count): set it explicitly to the deployment's connection budget, e.g. `?sslmode=…&pool_max_conns=4&pool_min_conns=1`. |
 | `EIDAS_AUDIT_TOPIC` | `audit.signing` | Broker topic for signflow's lifecycle/validation evidence (shared with the provider so both feed one hash-chain) |
 | `EIDAS_AUDIT_OUTBOX_DIR` | — | When set, audit emission is durable + non-blocking: events spool to this directory and a background drainer publishes them + flushes on shutdown. Unset → synchronous publish (dev) |
@@ -268,7 +271,7 @@ signflow/
 │   ├── clients.go    — Doer + on-behalf transport; typed HTTPError
 │   ├── signer.go     — signing provider (prepare · status · submit · download · validate)
 │   ├── document.go   — document service (metadata · data-objects · complete · store-signed · content)
-│   └── envelope.go   — envelope service (get envelope · mark slot signed)
+│   └── envelope.go   — envelope service (get envelope · claim the slot · mark slot signed)
 ├── store/                  — durable state (signing + validation schemas)
 │   ├── store.go      — the Store contract + row types (Job, Signature, Report)
 │   ├── postgres.go   — SECURITY DEFINER procedure calls over the EXECUTE-only role

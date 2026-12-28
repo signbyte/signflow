@@ -571,3 +571,25 @@ func TestSignerStatusReadsTheErrorAndTheHash(t *testing.T) {
 	qt.Check(t, qt.Equals(out.Documents[0].DocumentHash, "aGFzaA=="))
 	qt.Check(t, qt.DeepEquals(out.Documents[0].Error, &DocError{Code: "err:signing:providerRefused", Message: "no"}))
 }
+
+// The envelope service's claim of a slot, and its release, go out as this service.
+func TestEnvelopeFinishingBuildsRequests(t *testing.T) {
+	d := &fakeDoer{resp: okResp(`{"granted":false,"reason":"cancelled"}`)}
+	env := NewEnvelope(d, "http://envelope/", "aud")
+
+	res, err := env.ClaimFinishing(context.Background(), "env-1", "slot-1", "job-1", 300)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.DeepEquals(res, &Finishing{Reason: "cancelled"}))
+	qt.Assert(t, qt.HasLen(d.calls, 1))
+	qt.Check(t, qt.Equals(d.last().method, http.MethodPost))
+	qt.Check(t, qt.Equals(d.last().url, "http://envelope/api/v1/envelopes/env-1/slots/slot-1/finishing"))
+	qt.Check(t, qt.Equals(d.last().scope, scopeEnvelopeTransition))
+	qt.Check(t, qt.IsFalse(d.last().onBehalf))
+	qt.Check(t, qt.JSONEquals(d.last().body, map[string]any{"jobId": "job-1", "ttlSeconds": 300}))
+
+	d.resp = okResp("")
+	qt.Assert(t, qt.IsNil(env.ReleaseFinishing(context.Background(), "env-1", "slot-1", "job 1")))
+	qt.Check(t, qt.Equals(d.last().method, http.MethodDelete))
+	qt.Check(t, qt.Equals(d.last().url, "http://envelope/api/v1/envelopes/env-1/slots/slot-1/finishing?jobId=job+1"))
+	qt.Check(t, qt.Equals(d.last().scope, scopeEnvelopeTransition))
+}

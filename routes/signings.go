@@ -147,6 +147,19 @@ func (r *router) signingStatus(ctx *azugo.Context) {
 		return
 	}
 
+	// A signature that was made and not stored is evidence too, told by the one
+	// read that ended the signing.
+	if d := res.Discarded; d != nil {
+		r.Audit().SignatureDiscarded(ctx, audit.Discarded{
+			CallerSub:  ctx.User().ID(),
+			EnvelopeID: d.EnvelopeID,
+			SlotID:     d.SlotID,
+			JobID:      res.JobID,
+			Format:     d.Format,
+			Reason:     d.Reason,
+		})
+	}
+
 	// On the turn a signing first completes, the conductor validates the container;
 	// record that lifecycle evidence. A replayed poll carries no validation, so this
 	// emits once.

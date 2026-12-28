@@ -50,7 +50,7 @@ func (c *Conductor) claim(ctx context.Context, key string, ttlSeconds int) (rele
 // endJob ends a signing that will not be finished. A failure is logged: its chain
 // then frees when the lock expires.
 func (c *Conductor) endJob(ctx context.Context, jobID string) {
-	if err := c.store.EndJob(ctx, jobID); err != nil {
+	if err := c.store.EndJob(ctx, jobID, ""); err != nil {
 		c.log.Warn("could not end the signing", zap.String("job_id", jobID), zap.Error(err))
 	}
 }

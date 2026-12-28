@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -237,6 +238,35 @@ type fakeEnvelope struct {
 	// getCalls records how many times it was read.
 	view     *clients.EnvelopeView
 	getCalls int
+
+	// finishing is the answer to a claim of a slot, granted when nil; claimErr
+	// fails it. claims and releases record who asked and who gave back; onClaim
+	// runs at each claim.
+	finishing        *clients.Finishing
+	claimErr         error
+	claims, releases []string
+	onClaim          func()
+}
+
+func (f *fakeEnvelope) ClaimFinishing(_ context.Context, envelopeID, slotID, jobID string, ttlSeconds int) (*clients.Finishing, error) {
+	f.claims = append(f.claims, fmt.Sprintf("%s %s %s %d", envelopeID, slotID, jobID, ttlSeconds))
+	if f.onClaim != nil {
+		f.onClaim()
+	}
+	if f.claimErr != nil {
+		return nil, f.claimErr
+	}
+	if f.finishing != nil {
+		return f.finishing, nil
+	}
+
+	return &clients.Finishing{Granted: true}, nil
+}
+
+func (f *fakeEnvelope) ReleaseFinishing(_ context.Context, envelopeID, slotID, jobID string) error {
+	f.releases = append(f.releases, envelopeID+" "+slotID+" "+jobID)
+
+	return nil
 }
 
 func (f *fakeEnvelope) GetEnvelope(_ context.Context, _ string, _ clients.OnBehalf) (*clients.EnvelopeView, error) {

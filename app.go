@@ -269,3 +269,6 @@ func (a *App) SetAuthMiddleware(mw azugo.RequestHandlerFunc) { a.authMW = mw }
 
 // SetConductor injects the signing conductor (test use only).
 func (a *App) SetConductor(c *orchestrator.Conductor) { a.conductor = c }
+
+// SetAudit injects the evidence recorder (test use only).
+func (a *App) SetAudit(r *audit.Recorder) { a.audit = r }

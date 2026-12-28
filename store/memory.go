@@ -112,13 +112,20 @@ func (m *Memory) end(j *Job) {
 func (m *Memory) ended(j *Job) bool { return m.ends[j.JobID].ended || Final(j.State) }
 
 // EndJob marks a job ended and frees its hold, or ErrNotFound.
-func (m *Memory) EndJob(_ context.Context, jobID string) error {
+func (m *Memory) EndJob(_ context.Context, jobID, reason string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	j, ok := m.jobs[jobID]
 	if !ok {
 		return ErrNotFound
+	}
+	// Mirrors signing.end_job: with a reason the job has failed for it.
+	if reason != "" && j.State != StateCompleted {
+		j.State = StateFailed
+		if j.EndReason == "" {
+			j.EndReason = reason
+		}
 	}
 	m.end(j)
 

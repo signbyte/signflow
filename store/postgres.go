@@ -135,8 +135,12 @@ func (p *Postgres) ReconcileJob(ctx context.Context, jobID, state string) (strin
 }
 
 // EndJob ends a job via signing.end_job.
-func (p *Postgres) EndJob(ctx context.Context, jobID string) error {
-	_, err := p.call(ctx, "signing.end_job", map[string]any{"job_id": jobID})
+func (p *Postgres) EndJob(ctx context.Context, jobID, reason string) error {
+	body := map[string]any{"job_id": jobID}
+	if reason != "" {
+		body["reason"] = reason
+	}
+	_, err := p.call(ctx, "signing.end_job", body)
 
 	return err
 }
