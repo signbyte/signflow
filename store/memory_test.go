@@ -198,3 +198,31 @@ func TestMemoryAFinishingClaimKeepsTheChainHeld(t *testing.T) {
 
 	qt.Check(t, qt.IsTrue(m.locks["env"].expires.After(m.ends["job"].claimed)))
 }
+
+// A job ended for a reason has failed for it: the first reason is kept, and a
+// completed job stays completed.
+func TestMemoryEndJobWithAReason(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	for _, id := range []string{"job-1", "job-2", "job-3"} {
+		qt.Assert(t, qt.IsNil(m.SaveJob(ctx, SaveJobInput{JobID: id, EnvelopeID: "env-1", SlotID: "slot-1"})))
+	}
+	_, err := m.ReconcileJob(ctx, "job-3", StateCompleted)
+	qt.Assert(t, qt.IsNil(err))
+
+	qt.Assert(t, qt.IsNil(m.EndJob(ctx, "job-1", "err:signing:envelopeCancelled")))
+	qt.Assert(t, qt.IsNil(m.EndJob(ctx, "job-1", "err:signing:slotSigned")))
+	qt.Assert(t, qt.IsNil(m.EndJob(ctx, "job-1", "")))
+	qt.Assert(t, qt.IsNil(m.EndJob(ctx, "job-2", "")))
+	qt.Assert(t, qt.IsNil(m.EndJob(ctx, "job-3", "err:signing:envelopeCancelled")))
+
+	for id, want := range map[string][2]string{
+		"job-1": {StateFailed, "err:signing:envelopeCancelled"},
+		"job-2": {"PREPARING", ""},
+		"job-3": {StateCompleted, ""},
+	} {
+		j, err := m.GetJob(ctx, id)
+		qt.Assert(t, qt.IsNil(err))
+		qt.Check(t, qt.DeepEquals([2]string{j.State, j.EndReason}, want), qt.Commentf("%s", id))
+	}
+}

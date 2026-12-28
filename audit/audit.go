@@ -103,3 +103,33 @@ func (r *Recorder) AuthAssurance(ctx *azugo.Context, a Assurance) {
 		r.log.Error("eidas assurance emit failed", zap.Error(err))
 	}
 }
+
+// Discarded is a signature the provider made and that was not stored: who asked
+// for it, the slot it was for, the signing it came from and why it was refused.
+type Discarded struct {
+	CallerSub  string
+	EnvelopeID string
+	SlotID     string
+	JobID      string
+	Format     string
+	Reason     string
+}
+
+// SignatureDiscarded records that a signature was made and not stored. Like the
+// other lifecycle events, emission is best-effort and never blocks the request.
+func (r *Recorder) SignatureDiscarded(ctx *azugo.Context, d Discarded) {
+	if r == nil || r.eidas == nil {
+		return
+	}
+
+	err := r.eidas.SignatureDiscarded(ctx, eidas.Signature{
+		Actor:      broker.Actor{ID: d.CallerSub, Type: "user"},
+		EnvelopeID: d.EnvelopeID,
+		Slot:       d.SlotID,
+		StateRef:   d.JobID,
+		Format:     eidas.SignatureFormat(d.Format),
+	}, d.Reason)
+	if err != nil {
+		r.log.Error("eidas discarded-signature emit failed", zap.Error(err))
+	}
+}

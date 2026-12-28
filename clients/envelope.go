@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -97,4 +98,46 @@ func (c *Envelope) GetEnvelope(ctx context.Context, envelopeID string, obo OnBeh
 	}
 
 	return &out, nil
+}
+
+// Finishing is the envelope service's answer to a claim of a slot's finishing:
+// granted, or refused for a reason.
+type Finishing struct {
+	Granted bool   `json:"granted"`
+	Reason  string `json:"reason"`
+}
+
+// claimFinishingRequest is the body of a claim of a slot's finishing.
+type claimFinishingRequest struct {
+	JobID      string `json:"jobId"`
+	TTLSeconds int    `json:"ttlSeconds"`
+}
+
+// ClaimFinishing claims the storing of a slot's signature for a job, for at most
+// ttlSeconds. Granted, the envelope is not closed until the signature is
+// reported, the claim is given back or it ends by itself. A repeated claim by the
+// same job is granted again.
+func (c *Envelope) ClaimFinishing(ctx context.Context, envelopeID, slotID, jobID string, ttlSeconds int) (*Finishing, error) {
+	body, err := json.Marshal(claimFinishingRequest{JobID: jobID, TTLSeconds: ttlSeconds})
+	if err != nil {
+		return nil, fmt.Errorf("envelope: marshal finishing: %w", err)
+	}
+
+	var out Finishing
+	if err := doJSON(ctx, c.doer, "envelope", c.audience, scopeEnvelopeTransition, http.MethodPost, c.finishingURL(envelopeID, slotID), body, "application/json", &out); err != nil {
+		return nil, err
+	}
+
+	return &out, nil
+}
+
+// ReleaseFinishing gives a job's claim back: the signature was not stored.
+func (c *Envelope) ReleaseFinishing(ctx context.Context, envelopeID, slotID, jobID string) error {
+	target := c.finishingURL(envelopeID, slotID) + "?jobId=" + url.QueryEscape(jobID)
+
+	return doJSON(ctx, c.doer, "envelope", c.audience, scopeEnvelopeTransition, http.MethodDelete, target, nil, "", nil)
+}
+
+func (c *Envelope) finishingURL(envelopeID, slotID string) string {
+	return fmt.Sprintf("%s/api/v1/envelopes/%s/slots/%s/finishing", c.baseURL, envelopeID, slotID)
 }

@@ -17,9 +17,15 @@ import (
 type countingStore struct {
 	store.Store
 	records atomic.Int32
+	// recordErr, when set, fails the recording of a signature.
+	recordErr error
 }
 
 func (s *countingStore) InsertSignature(ctx context.Context, in store.SignatureInput) (string, error) {
+	if s.recordErr != nil {
+		return "", s.recordErr
+	}
+
 	id, err := s.Store.InsertSignature(ctx, in)
 	if err == nil {
 		s.records.Add(1)
