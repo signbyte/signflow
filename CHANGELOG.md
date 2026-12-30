@@ -21,6 +21,19 @@ nothing is marked and signing goes on as before. Nothing to set.
 - **A container in which a signed file was changed after signing is not signed:** the document service's
   `422 err:document:changedAfterSigning` is relayed.
 
+### Fixed
+
+- **One request that goes away no longer costs the others their sign-in.** When the request that
+  was fetching the authorization server's signing keys was cut off, the others could be answered `503` for up to 30
+  seconds. The fetch now goes on without it, for 10 seconds at most.
+- **A validation report that counts more or fewer signatures than it lists is no longer answered `PASSED`** but
+  `INDETERMINATE`. Answers stored before are not worked out again. go-validation-answer v2.0.1.
+- **Evidence kept on the disk survives a power cut:** each event is pressed to the disk before the service goes on, which
+  takes a few milliseconds. go-eidas-audit v2.2.0.
+- **The first answer to a token without a one-time value is no longer logged as a warning.** Those lines said
+  `request error` for the normal start of a call; they are now at debug. An alert that counts them has to go.
+- go-authbyte v0.58.0 (was v0.55.0).
+
 ## v0.6.0
 
 **Deploy in this order: the database release of the same change, the envelope service, this service, the web
