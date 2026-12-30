@@ -67,11 +67,14 @@ func (c *Documents) CurrentHead(ctx context.Context, rootID string, obo OnBehalf
 }
 
 // DataObject is one inner file of an ASiC-E container being co-signed: the
-// in-container filename and its canonical digest.
+// in-container filename and its canonical digest. NotSignedByAll marks a file
+// that at least one signature in the container does not cover; a document service
+// that does not send it marks nothing.
 type DataObject struct {
-	Name        string `json:"name"`
-	ContentHash string `json:"contentHash"`
-	Algorithm   string `json:"algorithm"`
+	Name           string `json:"name"`
+	ContentHash    string `json:"contentHash"`
+	Algorithm      string `json:"algorithm"`
+	NotSignedByAll bool   `json:"notSignedByAll"`
 }
 
 type dataObjectsResponse struct {

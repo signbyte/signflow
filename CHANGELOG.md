@@ -3,6 +3,24 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.7.0
+
+**Deploy the document service of the same change first:** it marks the files this release asks about. On an older one
+nothing is marked and signing goes on as before. Nothing to set.
+
+### Changed
+
+- **A container with a file that not every signature covers is signed only once the signer has confirmed the file.**
+  `POST /api/v1/signings` takes `confirmedFiles` (at most 1000 names of at most 1024 characters). A marked file that is
+  not in it, by its exact name: `409 err:signing:filesNotSignedByAll`, and nothing is begun at the signing provider.
+  The answer carries no file names. **A caller that does not send the field can no longer sign such a container.** One
+  uploaded before the document service marked files has to be uploaded again to be signed.
+- **The answer of a begun signing lists the confirmed files** as `confirmedFiles`; left out when nothing was marked.
+- **The evidence records the consent:** `signing.consent` with the person, the envelope, the slot and the hash of the
+  document signed, at best effort.
+- **A container in which a signed file was changed after signing is not signed:** the document service's
+  `422 err:document:changedAfterSigning` is relayed.
+
 ## v0.6.0
 
 **Deploy in this order: the database release of the same change, the envelope service, this service, the web

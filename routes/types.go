@@ -35,6 +35,9 @@ type createSigningRequest struct {
 	// in-browser flow, which never leaves the page.
 	PostAuthRedirect  string `json:"postAuthRedirect"`
 	AuthErrorRedirect string `json:"authErrorRedirect"`
+	// ConfirmedFiles names the files of a container that the signer has confirmed
+	// although not every signature in it covers them. Never logged.
+	ConfirmedFiles []string `json:"confirmedFiles" validate:"max=1000,dive,max=1024"`
 }
 
 // Validate implements azugo.Validator (ctx.Body.JSON auto-validates).
@@ -82,6 +85,9 @@ type signingResponse struct {
 	Documents           []digestRef `json:"documents,omitempty"`
 	ContainerID         string      `json:"containerId,omitempty"`
 	SignatureID         string      `json:"signatureId,omitempty"`
+	// ConfirmedFiles are the files not signed by all that the signer confirmed,
+	// on the answer of a begun signing; left out when there are none.
+	ConfirmedFiles []string `json:"confirmedFiles,omitempty"`
 	// Error says why the signing failed; present only in state FAILED.
 	Error *orchestrator.SigningError `json:"error,omitempty"`
 }

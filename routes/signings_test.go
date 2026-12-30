@@ -38,9 +38,14 @@ type stubSigner struct {
 	// lastOpts captures the most recent prepare options (a pointer so the value
 	// receiver writes through), letting a test assert what the route threaded down.
 	lastOpts *clients.PrepareOptions
+	// prepared collects the documents of each prepare call.
+	prepared *[]clients.PrepareDoc
 }
 
-func (s stubSigner) Prepare(_ context.Context, _ string, _ []clients.PrepareDoc, opts clients.PrepareOptions) (*clients.PrepareResult, error) {
+func (s stubSigner) Prepare(_ context.Context, _ string, docs []clients.PrepareDoc, opts clients.PrepareOptions) (*clients.PrepareResult, error) {
+	if s.prepared != nil {
+		*s.prepared = append(*s.prepared, docs...)
+	}
 	if s.lastOpts != nil {
 		*s.lastOpts = opts
 	}
@@ -83,15 +88,20 @@ func (s stubSigner) Archive(_ context.Context, signed []byte, _, _ string) ([]by
 }
 
 // stubDocs answers as the document service; its error fields script a refusal.
-type stubDocs struct{ archivedErr, signedErr error }
+type stubDocs struct {
+	archivedErr, signedErr, objectsErr error
+	// kind and objects describe the document to be signed.
+	kind    string
+	objects []clients.DataObject
+}
 
-func (stubDocs) Metadata(context.Context, string, clients.OnBehalf) (*clients.Meta, error) {
+func (s stubDocs) Metadata(context.Context, string, clients.OnBehalf) (*clients.Meta, error) {
 	sum := sha256.Sum256([]byte("full-container-bytes"))
 
-	return &clients.Meta{ID: "doc-1", Filename: "c.pdf", ContentHash: base64.StdEncoding.EncodeToString(sum[:])}, nil
+	return &clients.Meta{ID: "doc-1", Kind: s.kind, Filename: "c.pdf", ContentHash: base64.StdEncoding.EncodeToString(sum[:])}, nil
 }
-func (stubDocs) DataObjects(context.Context, string, clients.OnBehalf) ([]clients.DataObject, error) {
-	return nil, nil
+func (s stubDocs) DataObjects(context.Context, string, clients.OnBehalf) ([]clients.DataObject, error) {
+	return s.objects, s.objectsErr
 }
 func (stubDocs) Complete(context.Context, string, []byte, clients.OnBehalf) (*clients.Container, error) {
 	return &clients.Container{ContainerID: "cont-1"}, nil
