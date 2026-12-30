@@ -24,7 +24,8 @@ import (
 var inBrowserFlows = map[string]bool{"webEid": true, "legacyEid": true}
 
 // createSigning — POST /api/v1/signings: begin signing a slot.
-// {envelopeId, slotId, flow, sigFormat, documentId} → {jobId, state, authorizeUrl?}.
+// {envelopeId, slotId, flow, sigFormat, documentId, confirmedFiles?} →
+// {jobId, state, authorizeUrl?, confirmedFiles?}.
 func (r *router) createSigning(ctx *azugo.Context) {
 	if !r.requireScope(ctx, "create") {
 		return
@@ -74,6 +75,7 @@ func (r *router) createSigning(ctx *azugo.Context) {
 		SealID:             req.SealID,
 		PostAuthRedirect:   req.PostAuthRedirect,
 		AuthErrorRedirect:  req.AuthErrorRedirect,
+		ConfirmedFiles:     req.ConfirmedFiles,
 	})
 	if err != nil {
 		// A binding rejection is itself evidence — record it before refusing.
@@ -101,6 +103,14 @@ func (r *router) createSigning(ctx *azugo.Context) {
 		LoA:            loa,
 		BindingOutcome: "bound",
 	})
+	if len(res.ConfirmedFiles) > 0 {
+		r.Audit().ConsentCaptured(ctx, audit.Consent{
+			CallerSub:    ctx.User().ID(),
+			EnvelopeID:   req.EnvelopeID,
+			SlotID:       req.SlotID,
+			DocumentHash: res.DocumentHash,
+		})
+	}
 
 	// Surface the per-document digests for the in-browser flow; redirect flows carry
 	// an authorize URL and no digests.
@@ -120,6 +130,8 @@ func (r *router) createSigning(ctx *azugo.Context) {
 		AuthorizeURL:  res.AuthorizeURL,
 		SignAlgorithm: res.SignAlgorithm,
 		Documents:     docs,
+
+		ConfirmedFiles: res.ConfirmedFiles,
 	})
 }
 
@@ -455,7 +467,15 @@ func (r *router) archiveTimestamp(ctx *azugo.Context) {
 
 // mapErr maps a conductor/store error onto the right problem envelope.
 func (r *router) mapErr(ctx *azugo.Context, err error) {
+	var unconfirmed *orchestrator.FilesNotSignedByAllError
 	switch {
+	case errors.As(err, &unconfirmed):
+		// The platform's field list holds numbers and reason words only, so the file
+		// names are not in the answer: the caller has them from the document.
+		ctx.Error(pkerrors.NewProblem("err:signing:filesNotSignedByAll",
+			pkerrors.WithStatus(fasthttp.StatusConflict),
+			pkerrors.WithTitle("A file in the container is not signed by all"),
+			pkerrors.WithDetail("each file not signed by all must be named in confirmedFiles")))
 	case errors.Is(err, store.ErrNotFound):
 		ctx.Error(pkerrors.NewProblem("err:signing:notFound",
 			pkerrors.WithDetail("unknown job")))

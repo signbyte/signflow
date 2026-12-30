@@ -133,3 +133,31 @@ func (r *Recorder) SignatureDiscarded(ctx *azugo.Context, d Discarded) {
 		r.log.Error("eidas discarded-signature emit failed", zap.Error(err))
 	}
 }
+
+// Consent is a signer's confirmation that they sign a document although not every
+// signature in it covers each of its files. It carries no file names.
+type Consent struct {
+	CallerSub  string
+	EnvelopeID string
+	SlotID     string
+	// DocumentHash is the content hash of the document being signed.
+	DocumentHash string
+}
+
+// ConsentCaptured records the signer's consent against the document's hash. Like
+// the other lifecycle events, emission is best-effort and never blocks the request.
+func (r *Recorder) ConsentCaptured(ctx *azugo.Context, c Consent) {
+	if r == nil || r.eidas == nil {
+		return
+	}
+
+	err := r.eidas.ConsentCaptured(ctx, eidas.Consent{
+		Actor:        broker.Actor{ID: c.CallerSub, Type: "user"},
+		EnvelopeID:   c.EnvelopeID,
+		Slot:         c.SlotID,
+		DocumentHash: c.DocumentHash,
+	})
+	if err != nil {
+		r.log.Error("eidas consent emit failed", zap.Error(err))
+	}
+}

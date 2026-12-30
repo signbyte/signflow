@@ -54,7 +54,7 @@ The public probes return a plain `{status}` body; everything under `/api/v1` is 
 |---|---|---|
 | `GET /healthz` | — | Liveness — 200 whenever the process is up |
 | `GET /readyz` | — | Readiness — 503 (`{status:"not_ready"}`) when the signing/validation store is unreachable |
-| `POST /api/v1/signings` | `signatures:create` | Begin signing a slot: `{envelopeId, slotId, flow, sigFormat, documentId, …}` → `{jobId, state, authorizeUrl?}` (redirect flows) or `{signAlgorithm, documents[]}` (in-browser digests to sign) |
+| `POST /api/v1/signings` | `signatures:create` | Begin signing a slot: `{envelopeId, slotId, flow, sigFormat, documentId, confirmedFiles?, …}` → `{jobId, state, authorizeUrl?}` (redirect flows) or `{signAlgorithm, documents[]}` (in-browser digests to sign), with `confirmedFiles?` when the signer confirmed [files not signed by all](#a-container-with-a-file-not-signed-by-all) |
 | `GET /api/v1/signings/{jobId}/status?wait=` | `signatures:read` | Reconciled provider status; optional long-poll. On the first ready turn it assembles the container, records the signature, validates, and reports evidence — then idempotent → `{jobId, state, verificationCode?, verificationMessage?, signingDeadline?, containerId?, signatureId?, error?}`. `error` is `{code, providerMessage?}`, only in state `FAILED` ([why it failed](#refusals-and-failures)). `verificationCode`, `verificationMessage` + `signingDeadline` (epoch ms) ride along during the device-push confirmation window (eID Scan) — the code and prompt the user matches on their phone before authorizing |
 | `POST /api/v1/signings/{jobId}/client-signature` | `signatures:write` | Submit the in-browser (Web eID) client-produced signature value(s) → `{jobId, state}` |
 | `POST /api/v1/signings/{jobId}/abandon` | `signatures:write` | Release a signing attempt's chain lock **without** declining the slot (the signer cancelled at the provider and will retry); owner-checked, idempotent |
@@ -211,6 +211,15 @@ An envelope can gather several signatures on one document. The two formats co-si
 
 - **XAdES / ASiC-E — parallel, mergeable.** Each co-signature is computed independently over the container's inner data objects and merged with a keep-latest optimistic CAS. If the chain head advanced under the merge, the already-computed signature is re-submitted onto the new latest (bounded retries); exhausting them surfaces as a recoverable `chainAdvanced` conflict.
 - **PAdES — sequential, not mergeable.** A PDF signature is embedded incrementally, so only one signer may hold a chain at a time. A concurrent signer is refused (`err:signing:inProgress`, 409) and waits on `/api/v1/chain-free`; the lock is refreshed on each status poll, released as soon as the signing ends (completed, failed, refused, expired, abandoned, or refused for a changed document), and expires by TTL as a crash backstop. A signing that has ended takes no hold again, and ends only its own. An archive timestamp holds a lock of the same kind on its document. Once the lock frees, the next signer signs the chain's **current head** (the prior signer's signed PDF, resolved server-side — never a stale client id), and the store **keep-latest supersedes** it in place. The document service's one-signed-PDF-per-chain constraint is the correctness floor beneath this UX gate.
+
+### A container with a file not signed by all
+
+A container may hold a file that at least one of its signatures does not cover. The document service marks such a file `notSignedByAll` among the container's data objects. A signature made here covers every file, so the signer has to say first that they know: `confirmedFiles` names the marked files, **each of them, by the exact name the document service answers** (at most 1000 names of at most 1024 characters; never logged).
+
+- **A marked file is missing from the list:** `409 err:signing:filesNotSignedByAll`, before anything is asked of the signing provider. The answer carries no file names (the platform's `errors` member holds field numbers and reason words only); the caller reads them from the document.
+- **All are named:** the signing begins and the `201` answer lists them as `confirmedFiles`. The evidence records the signer's consent (`signing.consent`: the person, the envelope, the slot and the hash of the document; no names; at best effort).
+- **Nothing is marked:** `confirmedFiles` is ignored, nothing is recorded and the answer has no such field. A document service that does not send the mark marks nothing.
+- A container in which a signed file was changed after signing is refused by the document service; its `422 err:document:changedAfterSigning` is relayed as it is.
 
 ### An archive timestamp at any time
 

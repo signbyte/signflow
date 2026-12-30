@@ -59,6 +59,41 @@ var (
 	ErrArchiveInProgress = errors.New("orchestrator: the document is being archive-timestamped")
 )
 
+// FilesNotSignedByAllError refuses to sign a container that holds a file not
+// every signature in it covers, when the signer has not confirmed each such file.
+// Files are all of them, as the document service names them. The names are kept
+// out of the error text, which is logged.
+type FilesNotSignedByAllError struct{ Files []string }
+
+func (e *FilesNotSignedByAllError) Error() string {
+	return "orchestrator: the container holds a file not signed by all, and it is not confirmed"
+}
+
+// confirmedMarked returns the files marked as not signed by all, each of which
+// the signer must have confirmed. Names are compared exactly. A confirmed name
+// that marks nothing is not returned.
+func confirmedMarked(objs []clients.DataObject, confirmed []string) ([]string, error) {
+	named := make(map[string]bool, len(confirmed))
+	for _, name := range confirmed {
+		named[name] = true
+	}
+
+	var marked []string
+	missing := false
+	for _, o := range objs {
+		if !o.NotSignedByAll {
+			continue
+		}
+		marked = append(marked, o.Name)
+		missing = missing || !named[o.Name]
+	}
+	if missing {
+		return nil, &FilesNotSignedByAllError{Files: marked}
+	}
+
+	return marked, nil
+}
+
 // ArchiveRefusedError is the trust service's refusal to add an archive timestamp,
 // as the signing provider answered it. The provider's problem, whose detail is the
 // trust service's own message, is in the wrapped error.
@@ -298,6 +333,9 @@ type BeginInput struct {
 	// portal recovers the job on return. Empty for the in-browser flow.
 	PostAuthRedirect  string
 	AuthErrorRedirect string
+	// ConfirmedFiles names the files of a container that the signer has confirmed
+	// although not every signature in it covers them. Never logged.
+	ConfirmedFiles []string
 }
 
 // DigestOut is a per-document digest the in-browser client must sign, surfaced from
@@ -317,6 +355,11 @@ type BeginResult struct {
 	AuthorizeURL  string
 	SignAlgorithm string
 	Documents     []DigestOut
+	// ConfirmedFiles are the files not signed by all that the signer confirmed;
+	// empty when the container holds none.
+	ConfirmedFiles []string
+	// DocumentHash is the content hash of the document being signed.
+	DocumentHash string
 }
 
 // Begin fetches the document digest, asks the provider to prepare the job,
@@ -427,6 +470,7 @@ func (c *Conductor) Begin(ctx context.Context, in BeginInput) (*BeginResult, err
 	}
 
 	var prep *clients.PrepareResult
+	var confirmed []string
 	if sigFormat == formatPAdES {
 		// PAdES embeds the signature in the PDF (no hash-only mode), so the whole
 		// document transits the conductor to the provider as a transient byte conduit
@@ -455,6 +499,11 @@ func (c *Conductor) Begin(ctx context.Context, in BeginInput) (*BeginResult, err
 			objs, err := c.docs.DataObjects(ctx, signDocID, obo)
 			if err != nil {
 				return nil, fmt.Errorf("orchestrator: fetch container data objects: %w", err)
+			}
+			// Refused here, before anything is prepared at the provider.
+			confirmed, err = confirmedMarked(objs, in.ConfirmedFiles)
+			if err != nil {
+				return nil, err
 			}
 			for _, o := range objs {
 				prepDoc.Files = append(prepDoc.Files, clients.PrepareFile{
@@ -512,6 +561,9 @@ func (c *Conductor) Begin(ctx context.Context, in BeginInput) (*BeginResult, err
 		AuthorizeURL:  prep.AuthorizeURL(),
 		SignAlgorithm: prep.SignAlgorithm,
 		Documents:     digests,
+
+		ConfirmedFiles: confirmed,
+		DocumentHash:   meta.ContentHash,
 	}, nil
 }
 
